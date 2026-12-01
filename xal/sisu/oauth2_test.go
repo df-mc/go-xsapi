@@ -220,3 +220,26 @@ func TestUnexpectedStatusReadsReasonFromBody(t *testing.T) {
 		})
 	}
 }
+
+// With X-Err in the header, a stalled body is read no further than the Body preview.
+func TestUnexpectedStatusWithHeaderReadsOnlyPreview(t *testing.T) {
+	preview := strings.Repeat("x", 1<<10)
+	resp := &http.Response{
+		Status:     "401 Unauthorized",
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"X-Err": []string{"2148916229"}},
+		Body:       io.NopCloser(io.MultiReader(strings.NewReader(preview), stallReader{t})),
+		Request:    &http.Request{Method: http.MethodPost, URL: &url.URL{Scheme: "https", Host: "xsts.auth.xboxlive.com", Path: "/xsts/authorize"}},
+	}
+	if err := xal.UnexpectedStatus(resp); err.XErr != 0x8015DC05 || string(err.Body) != preview {
+		t.Fatalf("XErr = %#x, len(Body) = %d", err.XErr, len(err.Body))
+	}
+}
+
+// stallReader stands in for a body that never sends more.
+type stallReader struct{ t *testing.T }
+
+func (r stallReader) Read([]byte) (int, error) {
+	r.t.Error("read past the Body preview")
+	return 0, io.EOF
+}

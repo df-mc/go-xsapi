@@ -26,7 +26,7 @@ type StatusError struct {
 
 const (
 	maxStatusErrorBody = 1 << 10  // kept in StatusError.Body
-	maxStatusErrorRead = 64 << 10 // read to find the body's XErr past that preview
+	maxStatusErrorRead = 64 << 10 // read only without X-Err, to find the body's XErr past that preview
 )
 
 func (e *StatusError) Error() string {
@@ -57,7 +57,11 @@ func UnexpectedStatus(resp *http.Response) *StatusError {
 		err.XErr = uint32(n)
 	}
 	if resp.Body != nil {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStatusErrorRead))
+		limit := int64(maxStatusErrorRead)
+		if err.XErr != 0 {
+			limit = maxStatusErrorBody
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 		if len(body) > 0 {
 			err.Body = bytes.Clone(body[:min(len(body), maxStatusErrorBody)])
 		}
