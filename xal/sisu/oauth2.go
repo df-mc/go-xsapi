@@ -130,9 +130,10 @@ func (tf *tokenRefresher) Token() (*oauth2.Token, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		statusErr := xal.UnexpectedStatus(resp)
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if err != nil {
-			return nil, xal.UnexpectedStatus(resp)
+			return nil, statusErr
 		}
 		retrieveError := &oauth2.RetrieveError{
 			Response: resp,
@@ -148,7 +149,7 @@ func (tf *tokenRefresher) Token() (*oauth2.Token, error) {
 			retrieveError.ErrorDescription = response.ErrorDescription
 			retrieveError.ErrorURI = response.ErrorURI
 		}
-		return nil, errors.Join(xal.UnexpectedStatus(resp), retrieveError)
+		return nil, errors.Join(statusErr, retrieveError)
 	}
 	var tk *oauth2.Token
 	if err := json.NewDecoder(resp.Body).Decode(&tk); err != nil {
