@@ -195,3 +195,17 @@ func TestUnexpectedStatusWithoutReason(t *testing.T) {
 		t.Fatalf("Error() = %q, want %q", got, want)
 	}
 }
+
+// XSTS can name the reason only in the body's XErr field; the error still carries it.
+func TestUnexpectedStatusReadsReasonFromBody(t *testing.T) {
+	resp := &http.Response{
+		Status:     "401 Unauthorized",
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(`{"Identity":"0","XErr":2148916229,"Message":""}`)),
+		Request:    &http.Request{Method: http.MethodPost, URL: &url.URL{Scheme: "https", Host: "xsts.auth.xboxlive.com", Path: "/xsts/authorize"}},
+	}
+	if err := xal.UnexpectedStatus(resp); err.XErr != 0x8015DC05 {
+		t.Fatalf("XErr = %#x, want 0x8015DC05", err.XErr)
+	}
+}

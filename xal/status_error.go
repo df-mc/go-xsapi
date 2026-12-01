@@ -2,6 +2,7 @@ package xal
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +16,8 @@ type StatusError struct {
 	URL        string
 	Status     string
 	StatusCode int
-	// XErr is the numeric Xbox error code from the 'X-Err' response header, or 0 if absent.
+	// XErr is the numeric Xbox error code from the 'X-Err' response header, or from
+	// the body's XErr field when XSTS sends it only there; 0 if absent.
 	XErr uint32
 	// Body is the first 1 KiB of the response body. Error omits it because
 	// Sisu error bodies can carry tokens.
@@ -56,6 +58,12 @@ func UnexpectedStatus(resp *http.Response) *StatusError {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStatusErrorBody))
 		if len(body) > 0 {
 			err.Body = body
+		}
+		if err.XErr == 0 {
+			var reason struct{ XErr uint32 }
+			if json.Unmarshal(body, &reason) == nil {
+				err.XErr = reason.XErr
+			}
 		}
 		resp.Body = struct {
 			io.Reader
