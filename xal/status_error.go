@@ -17,7 +17,8 @@ type StatusError struct {
 	StatusCode int
 	// XErr is the numeric Xbox error code from the 'X-Err' response header, or 0 if absent.
 	XErr uint32
-	// Body is the first 1 KiB of the response body.
+	// Body is the first 1 KiB of the response body. Error omits it because
+	// Sisu error bodies can carry tokens.
 	Body []byte
 }
 
@@ -31,9 +32,6 @@ func (e *StatusError) Error() string {
 	s := fmt.Sprintf("%s %s: %s", e.Method, e.URL, e.Status)
 	if e.XErr != 0 {
 		s += fmt.Sprintf(" (X-Err 0x%08X)", e.XErr)
-	}
-	if body := bytes.TrimSpace(e.Body); len(body) > 0 {
-		s += fmt.Sprintf(": %q", body)
 	}
 	return s
 }

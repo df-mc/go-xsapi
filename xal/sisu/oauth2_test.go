@@ -75,6 +75,9 @@ func TestTokenSourceRefreshErrorIncludesOAuthBody(t *testing.T) {
 	if !errors.As(err, &retrieveError) {
 		t.Fatalf("error = %q, want oauth2.RetrieveError", err)
 	}
+	if string(statusErr.Body) != string(retrieveError.Body) {
+		t.Fatalf("StatusError.Body = %q, want %q", statusErr.Body, retrieveError.Body)
+	}
 }
 
 func TestExchangeUsesXALContextClient(t *testing.T) {
@@ -150,9 +153,9 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-// The error keeps Xbox's reason code and body, and callers can still read the whole body after it.
+// The error keeps Xbox's reason code and body, leaves the body out of its message, and callers can still read the whole body after it.
 func TestUnexpectedStatusKeepsReason(t *testing.T) {
-	const body = `{"XErr":2148916238,"Message":""}`
+	const body = `{"DeviceToken":"secret-device-token","XErr":2148916238}`
 	resp := &http.Response{
 		Status:     "400 Bad Request",
 		StatusCode: http.StatusBadRequest,
@@ -165,7 +168,7 @@ func TestUnexpectedStatusKeepsReason(t *testing.T) {
 	if err.XErr != 0x8015DC0E || string(err.Body) != body {
 		t.Fatalf("XErr = %#x, Body = %q", err.XErr, err.Body)
 	}
-	want := `POST https://device.auth.xboxlive.com/device/authenticate: 400 Bad Request (X-Err 0x8015DC0E): "{\"XErr\":2148916238,\"Message\":\"\"}"`
+	want := "POST https://device.auth.xboxlive.com/device/authenticate: 400 Bad Request (X-Err 0x8015DC0E)"
 	if got := err.Error(); got != want {
 		t.Fatalf("Error() = %s\nwant      %s", got, want)
 	}
