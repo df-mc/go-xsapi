@@ -23,7 +23,7 @@ func TestUnexpectedStatusKeepsReason(t *testing.T) {
 	if err.XErr != 0x8015DC0E || string(err.Body) != body {
 		t.Fatalf("XErr = %#x, Body = %q", err.XErr, err.Body)
 	}
-	want := `POST https://device.auth.xboxlive.com/device/authenticate: 400 Bad Request (X-Err 0X8015DC0E): "{\"XErr\":2148916238,\"Message\":\"\"}"`
+	want := `POST https://device.auth.xboxlive.com/device/authenticate: 400 Bad Request (X-Err 0x8015DC0E): "{\"XErr\":2148916238,\"Message\":\"\"}"`
 	if got := err.Error(); got != want {
 		t.Fatalf("Error() = %s\nwant      %s", got, want)
 	}
