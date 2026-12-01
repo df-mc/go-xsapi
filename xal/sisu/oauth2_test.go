@@ -75,6 +75,10 @@ func TestTokenSourceRefreshErrorIncludesOAuthBody(t *testing.T) {
 	if !errors.As(err, &retrieveError) {
 		t.Fatalf("error = %q, want oauth2.RetrieveError", err)
 	}
+	var statusErr *xal.StatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("error does not wrap xal.StatusError: %v", err)
+	}
 	if string(statusErr.Body) != string(retrieveError.Body) {
 		t.Fatalf("StatusError.Body = %q, want %q", statusErr.Body, retrieveError.Body)
 	}
