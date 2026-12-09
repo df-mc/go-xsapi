@@ -11,7 +11,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"strconv"
 	"sync"
 
 	"github.com/df-mc/go-xsapi/v2/xal"
@@ -440,28 +439,20 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 		s.resp = r
 		return r, nil
 	default:
-		errs := []error{
-			xal.UnexpectedStatus(resp),
-			wwwAuthenticate(resp.Header),
-		}
-		xerr := resp.Header.Get("X-Err")
-		if xerr != "" {
-			n, err := strconv.ParseUint(xerr, 10, 32)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("parse X-Err header as numerical error code: %w", err))
-			} else {
-				code := ErrorCode(n)
-				//noinspection GoDirectComparisonOfErrors
-				if code == ErrorCodeAccountCreationRequired {
-					acct, err := accountCreationRequired(resp, device, proofKey)
-					if err != nil {
-						errs = append(errs, fmt.Errorf("generate account creation URL: %w", err))
-					} else {
-						return nil, acct
-					}
+		statusErr := xal.UnexpectedStatus(resp)
+		errs := []error{statusErr, wwwAuthenticate(resp.Header)}
+		if statusErr.XErr != 0 {
+			code := ErrorCode(statusErr.XErr)
+			//noinspection GoDirectComparisonOfErrors
+			if code == ErrorCodeAccountCreationRequired {
+				acct, err := accountCreationRequired(resp, device, proofKey)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("generate account creation URL: %w", err))
+				} else {
+					return nil, acct
 				}
-				errs = append(errs, code)
 			}
+			errs = append(errs, code)
 		}
 		return nil, errors.Join(errs...)
 	}
