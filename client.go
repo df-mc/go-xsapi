@@ -481,6 +481,14 @@ func (r lazyRTA) Unsubscribe(ctx context.Context, sub *rta.Subscription) error {
 	return conn.Unsubscribe(ctx, sub)
 }
 
+// RequestOption specifies an option to be applied to an outgoing HTTP request.
+//
+// Callers may accept multiple RequestOptions as a variadic or slice parameter.
+// Options must be applied to the request using [Apply].
+//
+// A RequestOption must be reusable and must not hold any per-request state.
+type RequestOption = internal.RequestOption
+
 // AcceptLanguage returns a [internal.RequestOption] that appends the given
 // language tags to the 'Accept-Language' header on outgoing requests,
 // preserving any tags already present in the header.
