@@ -16,7 +16,7 @@ import (
 
 // New returns a new [Client] using the provided components. If MPSD drops the
 // connection ID it got from conn, the Client dials an RTA connection of its own
-// with client and stops using conn.
+// with client and uses that instead.
 func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
@@ -48,10 +48,10 @@ type Client struct {
 	// subscription is the Real-Time Activity (RTA) subscription used to
 	// receive notifications about changes to the session.
 	subscription *rta.Subscription
-	handler      *subscriptionHandler // registered on subscription
-	ownRTA       *rta.Conn            // rta, if renewConnection dialed it
-	// linkMu guards rta, subscription, handler and ownRTA, which a renewal replaces.
-	linkMu  sync.RWMutex
+	// renewed takes the place of rta and subscription once renewConnection has run.
+	renewed *renewedLink
+	linkMu  sync.RWMutex         // guards renewed
+	handler *subscriptionHandler // of the subscription in use; a renewal, holding renewSlot, replaces it
 	dialRTA func(context.Context) (*rta.Conn, error)
 	closed  atomic.Bool // CloseContext was called, so a renewal must not leave a connection open
 
@@ -109,13 +109,13 @@ func (c *Client) Close() error {
 func (c *Client) CloseContext(ctx context.Context) error {
 	c.closed.Store(true)
 	c.linkMu.RLock()
-	conn, subscription, own := c.rta, c.subscription, c.ownRTA
+	renewed := c.renewed
 	c.linkMu.RUnlock()
-	if own != nil {
-		return own.Close()
+	if renewed != nil {
+		_ = renewed.conn.Close()
 	}
-	if subscription.Active() {
-		if err := conn.Unsubscribe(ctx, subscription); err != nil {
+	if c.subscription.Active() {
+		if err := c.rta.Unsubscribe(ctx, c.subscription); err != nil {
 			return fmt.Errorf("mpsd: unsubscribe: %w", err)
 		}
 	}

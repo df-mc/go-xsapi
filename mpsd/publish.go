@@ -223,7 +223,7 @@ func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID u
 			return errors.Join(err, fmt.Errorf("renew connection ID: %w", renewErr))
 		}
 	}
-	if moveErr := c.reconcileSessionConnection(ctx, s); moveErr != nil {
+	if moveErr := retryMove(ctx, s, func() error { return c.reconcileSessionConnection(ctx, s) }); moveErr != nil {
 		return errors.Join(err, fmt.Errorf("move to renewed connection ID: %w", moveErr))
 	}
 	err = s.writeActivity(ctx)

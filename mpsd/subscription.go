@@ -43,10 +43,19 @@ func (c *Client) subscribe(ctx context.Context) (uuid.UUID, error) {
 	return uuid.Nil, errors.New("mpsd: missing RTA connection ID")
 }
 
+// renewedLink is an RTA connection that the Client dialed and its subscription.
+type renewedLink struct {
+	conn         *rta.Conn
+	subscription *rta.Subscription
+}
+
 // link returns the RTA connection and subscription that sessions depend on.
 func (c *Client) link() (rta.Provider, *rta.Subscription) {
 	c.linkMu.RLock()
 	defer c.linkMu.RUnlock()
+	if c.renewed != nil {
+		return c.renewed.conn, c.renewed.subscription
+	}
 	return c.rta, c.subscription
 }
 
@@ -65,26 +74,39 @@ func (c *Client) renewConnection(ctx context.Context) error {
 		return fmt.Errorf("subscribe to %q: %w", resourceURI, err)
 	}
 
-	// The old handler is retired. Its subscription is left on a shared connection,
-	// where it does nothing: unsubscribing could race with a reconnect.
+	_, replaced := c.link()
+	c.handler = handler
 	c.linkMu.Lock()
-	old := c.ownRTA
-	c.subscription.Handle(nil)
-	c.rta, c.subscription, c.handler, c.ownRTA = conn, subscription, handler, conn
+	old := c.renewed
+	c.renewed = &renewedLink{conn: conn, subscription: subscription}
 	c.linkMu.Unlock()
-	if old != nil {
-		go func() { _ = old.Close() }()
+
+	moved := make(chan struct{})
+	go func() {
+		if !c.closed.Load() {
+			// If conn drops from here on, its reconnect moves the sessions again.
+			c.reconcileMu.Lock()
+			handler.moveSessions(c.subscriptionData.Load().ConnectionID)
+			c.reconcileMu.Unlock()
+		}
+		close(moved)
+		// Only now is the old subscription not needed. It stays on a shared connection
+		// until the Client closes, as unsubscribing now could race with a reconnect.
+		replaced.Handle(nil)
+		if old != nil {
+			_ = old.conn.Close()
+		}
+	}()
+	select {
+	case <-moved:
+	case <-ctx.Done():
+		err = fmt.Errorf("move open sessions: %w", ctx.Err())
 	}
 	if c.closed.Load() {
 		_ = conn.Close()
 		return net.ErrClosed
 	}
-
-	// If conn drops from here on, its reconnect moves the sessions again.
-	c.reconcileMu.Lock()
-	defer c.reconcileMu.Unlock()
-	handler.moveSessions(c.subscriptionData.Load().ConnectionID)
-	return nil
+	return err
 }
 
 // resourceURI is the resource URI used to subscribe with RTA (Real-Time Activity) Services
@@ -184,8 +206,9 @@ func (h *subscriptionHandler) moveSessions(connectionID uuid.UUID) {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
 			defer cancel()
-			if err := moveSessionConnection(ctx, session, connectionID); err != nil {
-				if errors.Is(err, net.ErrClosed) {
+			move := func() error { return reconcileSessionConnection(ctx, session, connectionID) }
+			if err := retryMove(ctx, session, move); err != nil {
+				if session.Context().Err() != nil || h.closed.Load() {
 					return
 				}
 				session.log.Error("error updating connection ID", "err", err)
@@ -203,12 +226,12 @@ func (h *subscriptionHandler) moveSessions(connectionID uuid.UUID) {
 	wg.Wait()
 }
 
-// moveSessionConnection is reconcileSessionConnection for an open session, which
-// is closed on failure. It retries failures that may pass until ctx is done.
-func moveSessionConnection(ctx context.Context, session *Session, connectionID uuid.UUID) error {
+// retryMove calls move, which writes a connection ID to session, until it succeeds,
+// ctx is done, or session cannot be moved.
+func retryMove(ctx context.Context, session *Session, move func() error) error {
 	_, err := backoff.Retry(ctx, func() (struct{}, error) {
-		err := reconcileSessionConnection(ctx, session, connectionID)
-		if err != nil && (session.Context().Err() != nil || !temporaryFailure(err)) {
+		err := move()
+		if err != nil && (session.Context().Err() != nil || session.client.closed.Load() || !temporaryFailure(err)) {
 			err = backoff.Permanent(err)
 		}
 		return struct{}{}, err
@@ -222,10 +245,11 @@ func moveSessionConnection(ctx context.Context, session *Session, connectionID u
 // temporaryFailure reports whether a session may still exist after its update failed with err.
 func temporaryFailure(err error) bool {
 	var status *internal.StatusError
-	if errors.As(err, &status) {
-		return status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= http.StatusInternalServerError
+	if !errors.As(err, &status) {
+		return true
 	}
-	return !errors.Is(err, net.ErrClosed)
+	return status.StatusCode == http.StatusRequestTimeout || status.StatusCode == http.StatusTooManyRequests ||
+		status.StatusCode >= http.StatusInternalServerError
 }
 
 // HandleEvent handles an event received over the RTA subscription associated
