@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
+	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/rta"
 	"github.com/google/uuid"
 )
@@ -23,13 +26,87 @@ func (c *Client) subscribe(ctx context.Context) (uuid.UUID, error) {
 	c.subscribeMu.Lock()
 	defer c.subscribeMu.Unlock()
 
-	if err := c.rta.Subscribe(ctx, c.subscription); err != nil {
+	conn, subscription := c.link()
+	err := conn.Subscribe(ctx, subscription)
+	if err != nil {
+		// A renewal may have closed conn after it was read.
+		if renewedConn, renewed := c.link(); renewed != subscription {
+			err = renewedConn.Subscribe(ctx, renewed)
+		}
+	}
+	if err != nil {
 		return uuid.Nil, fmt.Errorf("mpsd: subscribe to %q: %w", resourceURI, err)
 	}
 	if data := c.subscriptionData.Load(); data != nil && data.ConnectionID != uuid.Nil {
 		return data.ConnectionID, nil
 	}
 	return uuid.Nil, errors.New("mpsd: missing RTA connection ID")
+}
+
+// renewedLink is an RTA connection that the Client dialed and its subscription.
+type renewedLink struct {
+	conn         *rta.Conn
+	subscription *rta.Subscription
+}
+
+// link returns the RTA connection and subscription that sessions depend on.
+func (c *Client) link() (rta.Provider, *rta.Subscription) {
+	c.linkMu.RLock()
+	defer c.linkMu.RUnlock()
+	if c.renewed != nil {
+		return c.renewed.conn, c.renewed.subscription
+	}
+	return c.rta, c.subscription
+}
+
+// renewConnection replaces a connection ID that MPSD has dropped and moves open
+// sessions to the new one. It uses a new RTA connection, because the current one
+// may be shared and still serve its other subscriptions. The caller must hold renewSlot.
+func (c *Client) renewConnection(ctx context.Context) error {
+	conn, err := c.dialRTA(ctx)
+	if err != nil {
+		return fmt.Errorf("dial RTA: %w", err)
+	}
+	handler := c.newSubscriptionHandler(c.handler)
+	subscription := rta.NewSubscription(resourceURI, handler)
+	if err := conn.Subscribe(ctx, subscription); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("subscribe to %q: %w", resourceURI, err)
+	}
+
+	_, replaced := c.link()
+	c.handler = handler
+	c.linkMu.Lock()
+	old := c.renewed
+	c.renewed = &renewedLink{conn: conn, subscription: subscription}
+	c.linkMu.Unlock()
+
+	moved := make(chan struct{})
+	go func() {
+		if !c.closed.Load() {
+			// If conn drops from here on, its reconnect moves the sessions again.
+			c.reconcileMu.Lock()
+			handler.moveSessions(c.subscriptionData.Load().ConnectionID)
+			c.reconcileMu.Unlock()
+		}
+		// Only now is the old subscription not needed. It stays on a shared connection
+		// until the Client closes, as unsubscribing now could race with a reconnect.
+		replaced.Handle(nil)
+		close(moved)
+		if old != nil {
+			_ = old.conn.Close()
+		}
+	}()
+	select {
+	case <-moved:
+	case <-ctx.Done():
+		err = fmt.Errorf("move open sessions: %w", ctx.Err())
+	}
+	if c.closed.Load() {
+		_ = conn.Close()
+		return net.ErrClosed
+	}
+	return err
 }
 
 // resourceURI is the resource URI used to subscribe with RTA (Real-Time Activity) Services
@@ -78,7 +155,15 @@ type subscriptionHandler struct {
 	*Client
 	log *slog.Logger
 
+	replaces *subscriptionHandler // retired, and set to nil, once this handler's subscription starts
+	retired  bool                 // guarded by reconcileMu
+
 	rta.NopSubscriptionHandler
+}
+
+// newSubscriptionHandler returns a handler that takes over from replaces, if not nil.
+func (c *Client) newSubscriptionHandler(replaces *subscriptionHandler) *subscriptionHandler {
+	return &subscriptionHandler{Client: c, log: c.log.With("src", "subscription handler"), replaces: replaces}
 }
 
 func (h *subscriptionHandler) HandleSubscribe(custom json.RawMessage) error {
@@ -96,18 +181,37 @@ func (h *subscriptionHandler) HandleSubscribe(custom json.RawMessage) error {
 	if data.ConnectionID == uuid.Nil {
 		return errors.New("missing RTA connection ID in subscription data")
 	}
+	if h.retired {
+		return nil // sessions have moved to another subscription
+	}
 	h.subscriptionData.Store(&data)
 
 	h.log.Debug("received subscription data", "connectionID", data.ConnectionID)
 
+	if h.replaces != nil {
+		h.replaces.retired = true
+		h.replaces = nil
+		return nil // renewConnection moves the sessions once RTA tracks this subscription
+	}
+	h.moveSessions(data.ConnectionID)
+	return nil
+}
+
+// moveTimeout bounds moving open sessions to a new connection ID; tests shorten it.
+var moveTimeout = 15 * time.Second
+
+// moveSessions moves open sessions to connectionID and closes those it cannot
+// move. The caller must hold reconcileMu, so a session that is stuck in another
+// update is left to its goroutine after moveTimeout.
+func (h *subscriptionHandler) moveSessions(connectionID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), moveTimeout)
 	sessions := h.sessionSnapshot()
 	var wg sync.WaitGroup
 	for _, session := range sessions {
 		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
-			defer cancel()
-			if err := reconcileSessionConnection(ctx, session, data.ConnectionID); err != nil {
-				if errors.Is(err, net.ErrClosed) {
+			move := func() error { return reconcileSessionConnection(ctx, session, connectionID) }
+			if err := retryMove(ctx, session, move); err != nil {
+				if session.Context().Err() != nil || h.closed.Load() {
 					return
 				}
 				session.log.Error("error updating connection ID", "err", err)
@@ -122,8 +226,37 @@ func (h *subscriptionHandler) HandleSubscribe(custom json.RawMessage) error {
 		})
 	}
 
-	wg.Wait()
-	return nil
+	go func() {
+		wg.Wait()
+		cancel()
+	}()
+	<-ctx.Done()
+}
+
+// retryMove calls move, which writes a connection ID to session, until it succeeds,
+// ctx is done, or session cannot be moved.
+func retryMove(ctx context.Context, session *Session, move func() error) error {
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		err := move()
+		if err != nil && (session.Context().Err() != nil || session.client.closed.Load() || !temporaryFailure(err)) {
+			err = backoff.Permanent(err)
+		}
+		return struct{}{}, err
+	})
+	if retryErr := backoff.AsRetryError(err); retryErr != nil {
+		return errors.Join(retryErr.LastErr, ctx.Err())
+	}
+	return err
+}
+
+// temporaryFailure reports whether a session may still exist after its update failed with err.
+func temporaryFailure(err error) bool {
+	var status *internal.StatusError
+	if !errors.As(err, &status) {
+		return true
+	}
+	return status.StatusCode == http.StatusRequestTimeout || status.StatusCode == http.StatusTooManyRequests ||
+		status.StatusCode >= http.StatusInternalServerError
 }
 
 // HandleEvent handles an event received over the RTA subscription associated
@@ -212,11 +345,14 @@ func (h *subscriptionHandler) syncSession(ctx context.Context, session *Session)
 func (h *subscriptionHandler) HandleError(err error) {
 	for _, session := range h.sessionSnapshot() {
 		// TODO: Cancel the background context of the session.
-		session.log.Error("subscription lost", "err", err)
 		go func() {
 			h.reconcileMu.RLock()
 			defer h.reconcileMu.RUnlock()
 
+			if h.retired || h.replaces != nil {
+				return // sessions depend on another subscription
+			}
+			session.log.Error("subscription lost", "err", err)
 			if closeErr := session.Close(); closeErr != nil {
 				session.log.Error("error closing session after subscription loss", "err", closeErr)
 				session.closeMu.Lock()

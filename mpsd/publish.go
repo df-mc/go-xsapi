@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/google/uuid"
@@ -124,7 +125,7 @@ func (c *Client) Publish(ctx context.Context, ref SessionReference, config Publi
 
 	switch resp.StatusCode {
 	case http.StatusCreated:
-		return c.createSession(ctx, ref, resp)
+		return c.createSession(ctx, ref, connectionID, resp)
 	default:
 		return nil, internal.UnexpectedStatusCode(resp)
 	}
@@ -135,9 +136,10 @@ func (c *Client) Publish(ctx context.Context, ref SessionReference, config Publi
 // When joining an existing multiplayer session, the session reference may be
 // nil or unavailable in the context. In that case, the session reference will
 // be automatically derived from the Content-Location header in the first request call.
+// The connectionID is the one the local member was written with.
 // The initial response will be used to decode the initial contents of the remote session.
 // The caller should close the response body after calling this method.
-func (c *Client) createSession(ctx context.Context, ref SessionReference, resp *http.Response) (*Session, error) {
+func (c *Client) createSession(ctx context.Context, ref SessionReference, connectionID uuid.UUID, resp *http.Response) (*Session, error) {
 	var d SessionDescription
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
 		return nil, fmt.Errorf("decode initial contents: %w", err)
@@ -159,7 +161,7 @@ func (c *Client) createSession(ctx context.Context, ref SessionReference, resp *
 		),
 	)
 
-	if err := s.writeActivity(ctx); err != nil {
+	if err := c.publishActivity(ctx, s, connectionID); err != nil {
 		err = fmt.Errorf("write activity handle: %w", err)
 		if err2 := s.Close(); err2 != nil {
 			err = errors.Join(err, fmt.Errorf("close session: %w", err2))
@@ -185,6 +187,56 @@ func (c *Client) createSession(ctx context.Context, ref SessionReference, resp *
 	}
 
 	return s, nil
+}
+
+// renewTimeout bounds the renewal and retry of a refused activity, as the caller's
+// context may have no deadline.
+const renewTimeout = time.Minute
+
+// renewPause spaces out renewals that do not help, as a refusal can have another
+// cause, such as a missing privilege.
+const renewPause = time.Minute
+
+// publishActivity writes the activity handle for s, whose member has connectionID.
+// MPSD refuses it when that ID is dead, which can happen while the RTA socket
+// still answers, so one refusal renews the ID unless another call already has.
+func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID uuid.UUID) error {
+	err := s.writeActivity(ctx)
+	if !refused(err) {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, renewTimeout)
+	defer cancel()
+	select {
+	case c.renewSlot <- struct{}{}:
+		defer func() { <-c.renewSlot }()
+	case <-ctx.Done():
+		return errors.Join(err, fmt.Errorf("wait for another renewal: %w", ctx.Err()))
+	}
+	renew := c.subscriptionData.Load().ConnectionID == connectionID
+	if renew {
+		if time.Since(c.uselessRenewal) < renewPause {
+			return err
+		}
+		s.log.Warn("activity refused; renewing the RTA connection ID", "err", err)
+		if renewErr := c.renewConnection(ctx); renewErr != nil {
+			return errors.Join(err, fmt.Errorf("renew connection ID: %w", renewErr))
+		}
+	}
+	if moveErr := retryMove(ctx, s, func() error { return c.reconcileSessionConnection(ctx, s) }); moveErr != nil {
+		return errors.Join(err, fmt.Errorf("move to renewed connection ID: %w", moveErr))
+	}
+	err = s.writeActivity(ctx)
+	if renew && refused(err) {
+		c.uselessRenewal = time.Now()
+	}
+	return err
+}
+
+// refused reports whether MPSD answered 403.
+func refused(err error) bool {
+	var status *internal.StatusError
+	return errors.As(err, &status) && status.StatusCode == http.StatusForbidden
 }
 
 // reconcileSessionConnection updates s to use the Client's current RTA

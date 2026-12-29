@@ -60,7 +60,18 @@ func ParseRetryAfter(value string) time.Duration {
 // The resp must be a client response because [http.Response.Request] is only
 // populated on responses received by the client.
 func UnexpectedStatusCode(resp *http.Response) error {
-	return fmt.Errorf("%s %s: %s", resp.Request.Method, resp.Request.URL, resp.Status)
+	return &StatusError{Method: resp.Request.Method, URL: resp.Request.URL.String(), Status: resp.Status, StatusCode: resp.StatusCode}
+}
+
+// StatusError is an HTTP response with an unexpected status code.
+type StatusError struct {
+	Method, URL string
+	Status      string
+	StatusCode  int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s %s: %s", e.Method, e.URL, e.Status)
 }
 
 // Do sends an HTTP request to the given URL using the provided client.
