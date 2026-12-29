@@ -89,10 +89,10 @@ func (c *Client) renewConnection(ctx context.Context) error {
 			handler.moveSessions(c.subscriptionData.Load().ConnectionID)
 			c.reconcileMu.Unlock()
 		}
-		close(moved)
 		// Only now is the old subscription not needed. It stays on a shared connection
 		// until the Client closes, as unsubscribing now could race with a reconnect.
 		replaced.Handle(nil)
+		close(moved)
 		if old != nil {
 			_ = old.conn.Close()
 		}
@@ -197,15 +197,18 @@ func (h *subscriptionHandler) HandleSubscribe(custom json.RawMessage) error {
 	return nil
 }
 
+// moveTimeout bounds moving open sessions to a new connection ID; tests shorten it.
+var moveTimeout = 15 * time.Second
+
 // moveSessions moves open sessions to connectionID and closes those it cannot
-// move. The caller must hold reconcileMu.
+// move. The caller must hold reconcileMu, so a session that is stuck in another
+// update is left to its goroutine after moveTimeout.
 func (h *subscriptionHandler) moveSessions(connectionID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), moveTimeout)
 	sessions := h.sessionSnapshot()
 	var wg sync.WaitGroup
 	for _, session := range sessions {
 		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
-			defer cancel()
 			move := func() error { return reconcileSessionConnection(ctx, session, connectionID) }
 			if err := retryMove(ctx, session, move); err != nil {
 				if session.Context().Err() != nil || h.closed.Load() {
@@ -223,7 +226,11 @@ func (h *subscriptionHandler) moveSessions(connectionID uuid.UUID) {
 		})
 	}
 
-	wg.Wait()
+	go func() {
+		wg.Wait()
+		cancel()
+	}()
+	<-ctx.Done()
 }
 
 // retryMove calls move, which writes a connection ID to session, until it succeeds,
@@ -237,7 +244,7 @@ func retryMove(ctx context.Context, session *Session, move func() error) error {
 		return struct{}{}, err
 	})
 	if retryErr := backoff.AsRetryError(err); retryErr != nil {
-		return retryErr.LastErr
+		return errors.Join(retryErr.LastErr, ctx.Err())
 	}
 	return err
 }

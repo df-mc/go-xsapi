@@ -140,29 +140,57 @@ func TestRenewalRetriesMovingRefusedSession(t *testing.T) {
 	}
 }
 
-// A stuck update of an open session must not hold a refused call past the renewal limit.
-func TestRenewalDoesNotWaitForStuckSession(t *testing.T) {
+// A stuck update of an open session must not hold a refused call past its deadline, block
+// later calls, or keep a replaced connection open.
+func TestStuckSessionDoesNotBlockRenewal(t *testing.T) {
+	defer func(old time.Duration) { moveTimeout = old }(moveTimeout)
+	moveTimeout = 500 * time.Millisecond
 	xbox := newFakeXbox(t)
 	client, _ := xbox.client(t)
 	open := mustPublish(t, client, "OPEN")
 	xbox.dropConnections()
+	mustPublish(t, client, "FIRST RENEWAL") // so that the next renewal replaces a connection the client owns
+	xbox.dropConnections()
 	open.syncMu.Lock()
 	defer open.syncMu.Unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := client.Publish(ctx, SessionReference{TemplateName: "template", Name: "NEW"}, PublishConfig{})
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Publish error = %v, want the deadline", err)
+
+	publishWithin := func(timeout time.Duration, name string) error {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.Publish(ctx, SessionReference{TemplateName: "template", Name: name}, PublishConfig{})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Publish %s is still waiting for the stuck session", name)
+			return nil
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Publish is still waiting for the stuck session")
 	}
+	if err := publishWithin(200*time.Millisecond, "NEW"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Publish error = %v, want the deadline", err)
+	}
+	if err := publishWithin(2*time.Second, "LATER"); err != nil {
+		t.Fatalf("Publish after the stuck renewal returned error: %v", err)
+	}
+	waitFor(t, "the replaced connection to close", func() bool { return xbox.open.Load() == 2 })
+}
+
+// A move that runs out of time must report that as well as the failure it was retrying.
+func TestRetryMoveReportsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		s := &Session{client: &Client{}, closed: make(chan struct{})}
+		err := retryMove(ctx, s, func() error { return &internal.StatusError{StatusCode: http.StatusServiceUnavailable} })
+		var status *internal.StatusError
+		if !errors.As(err, &status) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want the refusal and the deadline", err)
+		}
+	})
 }
 
 // A renewed socket that drops while sessions move must be replaced, and the sessions moved again.
