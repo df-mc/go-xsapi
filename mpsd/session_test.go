@@ -13,8 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/rta"
 	"github.com/df-mc/go-xsapi/v2/xal/xsts"
 	"github.com/google/uuid"
@@ -1027,9 +1029,129 @@ func TestPublishRenewsConnectionWhenActivityRefused(t *testing.T) {
 	}
 }
 
+// A refusal that arrives after another call renewed the ID must not replace the ID that call retries with.
+func TestPublishKeepsConnectionRenewedByAnotherCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dead := uuid.New()
+		directory := &connectionDirectory{dead: dead, status: http.StatusForbidden, connections: map[string]uuid.UUID{}}
+		provider := &reconnectingProvider{id: dead}
+		var attempts atomic.Int32
+		transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/handles" {
+				switch attempts.Add(1) {
+				case 2: // the second call's refusal, received while the first call retries
+					time.Sleep(time.Second)
+				case 3: // the first call's retry
+					time.Sleep(2 * time.Second)
+				}
+			}
+			return directory.RoundTrip(req)
+		})
+		client := New(&http.Client{Transport: transport}, provider, xsts.UserInfo{XUID: "1"}, slog.New(slog.DiscardHandler))
+		provider.client = client
+		provider.renewed = func(id uuid.UUID) {
+			directory.mu.Lock()
+			defer directory.mu.Unlock()
+			// Only the ID of the newest socket is alive.
+			directory.alive = id
+		}
+		var wg sync.WaitGroup
+		publish := func(name string) {
+			if _, err := client.Publish(context.Background(), SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: name}, PublishConfig{}); err != nil {
+				t.Errorf("Publish %s returned error: %v", name, err)
+			}
+		}
+		provider.reconnecting = func() {
+			// Let the second call's activity reach MPSD before the first renewal.
+			if provider.reconnects == 1 {
+				wg.Go(func() { publish("SECOND") })
+				synctest.Wait()
+			}
+		}
+		wg.Go(func() { publish("FIRST") })
+		wg.Wait()
+		if provider.reconnects != 1 {
+			t.Errorf("reconnects = %d, want 1", provider.reconnects)
+		}
+	})
+}
+
+// RTA redials for as long as an outage lasts, so a refused activity must not wait for it forever.
+func TestPublishReturnsRefusalWhenReconnectNeverFinishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dead := uuid.New()
+		directory := &connectionDirectory{dead: dead, status: http.StatusForbidden, connections: map[string]uuid.UUID{}}
+		provider := &reconnectingProvider{id: dead}
+		client := New(&http.Client{Transport: directory}, stuckReconnector{provider}, xsts.UserInfo{XUID: "1"}, slog.New(slog.DiscardHandler))
+		provider.client = client
+
+		_, err := client.Publish(context.Background(), SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template"}, PublishConfig{})
+		var status *internal.StatusError
+		if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden {
+			t.Fatalf("Publish error = %v, want the refusal", err)
+		}
+	})
+}
+
+// stuckReconnector is a provider whose replacement dials keep failing.
+type stuckReconnector struct{ *reconnectingProvider }
+
+func (stuckReconnector) Reconnect(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A failure that passes must not close an open session while it moves to a new connection ID.
+func TestRenewalRetriesOtherSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(*http.Request) (*http.Response, error)
+	}{
+		{"service unavailable", func(req *http.Request) (*http.Response, error) {
+			status := http.StatusServiceUnavailable
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: http.NoBody, Request: req}, nil
+		}},
+		{"transport error", func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dead := uuid.New()
+				directory := &connectionDirectory{dead: dead, status: http.StatusForbidden, connections: map[string]uuid.UUID{}}
+				provider := &reconnectingProvider{id: dead}
+				ref := SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "OTHER"}
+				var failed atomic.Bool
+				transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() == ref.URL().String() && provider.reconnects > 0 && failed.CompareAndSwap(false, true) {
+						return tc.fail(req)
+					}
+					return directory.RoundTrip(req)
+				})
+				client := New(&http.Client{Transport: transport}, provider, xsts.UserInfo{XUID: "1"}, slog.New(slog.DiscardHandler))
+				provider.client = client
+
+				other := &Session{client: client, ref: ref, log: client.log, h: NopHandler{}, closed: make(chan struct{})}
+				client.sessions[ref.URL().String()] = other
+				if _, err := client.Publish(context.Background(), SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "NEW"}, PublishConfig{}); err != nil {
+					t.Fatalf("Publish returned error: %v", err)
+				}
+				if !failed.Load() {
+					t.Fatal("no connection update failed")
+				}
+				if other.Context().Err() != nil {
+					t.Fatal("a failure that passed closed another session")
+				}
+				if got := directory.connections[ref.URL().String()]; got != provider.id {
+					t.Fatalf("other session has connection %s, want the renewed %s", got, provider.id)
+				}
+			})
+		})
+	}
+}
+
 // connectionDirectory is an MPSD that refuses activities of sessions on a dead connection ID.
 type connectionDirectory struct {
 	dead        uuid.UUID
+	alive       uuid.UUID // if set, the only connection ID that is not dead
 	status      int
 	persistent  bool
 	mu          sync.Mutex
@@ -1051,7 +1173,8 @@ func (d *connectionDirectory) RoundTrip(req *http.Request) (*http.Response, erro
 		if err := json.Unmarshal(body, &handle); err != nil {
 			return nil, err
 		}
-		if d.persistent || d.connections[handle.SessionReference.URL().String()] == d.dead {
+		connection := d.connections[handle.SessionReference.URL().String()]
+		if d.persistent || connection == d.dead || d.alive != uuid.Nil && connection != d.alive {
 			return respond(d.status, "")
 		}
 		return respond(http.StatusCreated, "")
@@ -1074,6 +1197,9 @@ type reconnectingProvider struct {
 	client     *Client
 	id         uuid.UUID
 	reconnects int
+
+	reconnecting func()          // if set, runs before the ID changes
+	renewed      func(uuid.UUID) // if set, runs with the new ID
 }
 
 func (p *reconnectingProvider) Subscribe(context.Context, *rta.Subscription) error {
@@ -1087,7 +1213,13 @@ func (p *reconnectingProvider) Unsubscribe(context.Context, *rta.Subscription) e
 
 func (p *reconnectingProvider) Reconnect(context.Context) error {
 	p.reconnects++
+	if p.reconnecting != nil {
+		p.reconnecting()
+	}
 	p.id = uuid.New()
+	if p.renewed != nil {
+		p.renewed(p.id)
+	}
 	return p.subscribed()
 }
 

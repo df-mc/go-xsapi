@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
+	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/rta"
 	"github.com/google/uuid"
 )
@@ -106,7 +110,7 @@ func (h *subscriptionHandler) HandleSubscribe(custom json.RawMessage) error {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
 			defer cancel()
-			if err := reconcileSessionConnection(ctx, session, data.ConnectionID); err != nil {
+			if err := moveSessionConnection(ctx, session, data.ConnectionID); err != nil {
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
@@ -124,6 +128,32 @@ func (h *subscriptionHandler) HandleSubscribe(custom json.RawMessage) error {
 
 	wg.Wait()
 	return nil
+}
+
+// moveSessionConnection is reconcileSessionConnection for an open session, which
+// is closed on failure. It retries failures that may pass until ctx is done.
+func moveSessionConnection(ctx context.Context, session *Session, connectionID uuid.UUID) error {
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		err := reconcileSessionConnection(ctx, session, connectionID)
+		if err != nil && !temporaryFailure(err) {
+			err = backoff.Permanent(err)
+		}
+		return struct{}{}, err
+	}, backoff.WithMaxElapsedTime(0))
+	if retryErr := backoff.AsRetryError(err); retryErr != nil {
+		return retryErr.LastErr
+	}
+	return err
+}
+
+// temporaryFailure reports whether err is a transport error or a status that asks for a retry.
+func temporaryFailure(err error) bool {
+	var status *internal.StatusError
+	if errors.As(err, &status) {
+		return status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= http.StatusInternalServerError
+	}
+	var transport *url.Error
+	return errors.As(err, &transport)
 }
 
 // HandleEvent handles an event received over the RTA subscription associated

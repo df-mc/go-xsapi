@@ -26,7 +26,8 @@ func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *sl
 		userInfo: userInfo,
 		log:      log,
 
-		sessions: make(map[string]*Session),
+		sessions:  make(map[string]*Session),
+		renewSlot: make(chan struct{}, 1),
 	}
 	c.reconnector, _ = conn.(rta.Reconnector)
 	c.subscription = rta.NewSubscription(resourceURI, &subscriptionHandler{
@@ -60,6 +61,9 @@ type Client struct {
 	// reconcileMu serializes session connection reconciliation with subscription
 	// reconnects so stale connection IDs cannot overwrite newer ones.
 	reconcileMu sync.RWMutex
+	// renewSlot admits one refused activity at a time, so a renewal cannot
+	// replace the connection ID another refused activity is being retried with.
+	renewSlot chan struct{}
 
 	sessions   map[string]*Session
 	sessionsMu sync.RWMutex
