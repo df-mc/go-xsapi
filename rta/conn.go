@@ -497,15 +497,15 @@ func (c *Conn) ensureWebSocket(ctx context.Context) (*websocket.Conn, error) {
 		return nil, fmt.Errorf("rta: dial: %w", err)
 	}
 	c.conn = conn
-	go c.read(conn)
+	go c.read(conn, make(chan struct{}))
 	return conn, nil
 }
 
 // read continuously reads JSON messages from the WebSocket connection and
 // dispatches them for handling. If the connection is lost unexpectedly, it
 // triggers a reconnect. If the Conn was closed by the user via [Conn.Close],
-// no reconnect is attempted.
-func (c *Conn) read(conn *websocket.Conn) {
+// no reconnect is attempted. It closes lost once conn has failed.
+func (c *Conn) read(conn *websocket.Conn, lost chan struct{}) {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	go c.probe(ctx, conn)
@@ -513,6 +513,7 @@ func (c *Conn) read(conn *websocket.Conn) {
 		var payload []json.RawMessage
 		if err := wsjson.Read(context.Background(), conn, &payload); err != nil {
 			c.drainExpected(conn)
+			close(lost)
 			if c.currentConn() != conn {
 				return
 			}

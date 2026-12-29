@@ -10,12 +10,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/rta"
 	"github.com/df-mc/go-xsapi/v2/xal/xsts"
@@ -1007,9 +1011,14 @@ func TestPublishRenewsConnectionWhenActivityRefused(t *testing.T) {
 			other := &Session{client: client, ref: ref, log: client.log, h: NopHandler{}, closed: make(chan struct{})}
 			client.sessions[ref.URL().String()] = other
 
-			session, err := client.Publish(context.Background(), SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "NEW"}, PublishConfig{})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Publish error = %v, want error %v", err, tc.wantErr)
+			// The second call must not reconnect again for a refusal that renewing did not lift.
+			var session *Session
+			for range 2 {
+				var err error
+				session, err = client.Publish(context.Background(), SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "NEW"}, PublishConfig{})
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("Publish error = %v, want error %v", err, tc.wantErr)
+				}
 			}
 			if provider.reconnects != tc.reconnects {
 				t.Fatalf("reconnects = %d, want %d", provider.reconnects, tc.reconnects)
@@ -1148,6 +1157,98 @@ func TestRenewalRetriesOtherSessions(t *testing.T) {
 	}
 }
 
+// Overlapping calls on a dead connection ID must all succeed over a real RTA socket.
+func TestRenewalOverRTA(t *testing.T) {
+	directory := &connectionDirectory{status: http.StatusForbidden, connections: map[string]uuid.UUID{}}
+	server := httptest.NewServer(http.HandlerFunc(directory.serveRTA))
+	defer server.Close()
+	httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "rta.xboxlive.com" {
+			req = req.Clone(req.Context())
+			req.URL.Scheme, req.URL.Host = "http", server.Listener.Addr().String()
+			return http.DefaultTransport.RoundTrip(req)
+		}
+		return directory.RoundTrip(req)
+	})}
+	log := slog.New(slog.DiscardHandler)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := rta.Dial(ctx, httpClient, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := New(httpClient, conn, xsts.UserInfo{XUID: "1"}, log)
+
+	template := SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template"}
+	open, err := client.Publish(ctx, template, PublishConfig{})
+	if err != nil {
+		t.Fatalf("Publish returned error: %v", err)
+	}
+	directory.mu.Lock()
+	directory.alive = uuid.New() // MPSD drops the connection ID; the socket stays up
+	directory.mu.Unlock()
+
+	sessions := make([]*Session, 6)
+	var wg sync.WaitGroup
+	for i := range sessions {
+		wg.Go(func() {
+			var err error
+			if i%2 == 0 {
+				sessions[i], err = client.Publish(ctx, template, PublishConfig{})
+			} else {
+				sessions[i], err = client.Join(ctx, uuid.New(), JoinConfig{})
+			}
+			if err != nil {
+				t.Errorf("call %d returned error: %v", i, err)
+			}
+		})
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	if directory.dials != 2 {
+		t.Errorf("RTA dials = %d, want 2", directory.dials)
+	}
+	for _, s := range append(sessions, open) {
+		if s.Context().Err() != nil {
+			t.Errorf("session %s was closed", s.ref.Name)
+		}
+		if got := directory.connections[s.ref.URL().String()]; got != directory.alive {
+			t.Errorf("session %s has connection %s, want the live %s", s.ref.Name, got, directory.alive)
+		}
+	}
+}
+
+// serveRTA gives each socket's subscription a new connection ID, the only live one from then on.
+func (d *connectionDirectory) serveRTA(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rta.xboxlive.com.V2"}})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	d.mu.Lock()
+	d.dials++
+	id := d.dials
+	d.mu.Unlock()
+	for {
+		var message []json.RawMessage
+		if err := wsjson.Read(r.Context(), conn, &message); err != nil {
+			return
+		}
+		connectionID := uuid.New()
+		d.mu.Lock()
+		d.alive = connectionID
+		d.mu.Unlock()
+		if err := wsjson.Write(r.Context(), conn, []any{1, message[1], rta.StatusOK, id, subscriptionData{ConnectionID: connectionID}}); err != nil {
+			return
+		}
+	}
+}
+
 // connectionDirectory is an MPSD that refuses activities of sessions on a dead connection ID.
 type connectionDirectory struct {
 	dead        uuid.UUID
@@ -1156,6 +1257,7 @@ type connectionDirectory struct {
 	persistent  bool
 	mu          sync.Mutex
 	connections map[string]uuid.UUID // by session URL
+	dials       int
 }
 
 func (d *connectionDirectory) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -1167,6 +1269,20 @@ func (d *connectionDirectory) RoundTrip(req *http.Request) (*http.Response, erro
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, err
+	}
+	if handle, ok := strings.CutPrefix(req.URL.Path, "/handles/"); ok {
+		// Joining through a handle writes the member to the session it points at.
+		ref := SessionReference{TemplateName: "template", Name: strings.TrimSuffix(handle, "/session")}
+		joined := req.Clone(req.Context())
+		joined.URL = ref.URL()
+		joined.Body = io.NopCloser(bytes.NewReader(body))
+		d.mu.Unlock()
+		defer d.mu.Lock()
+		resp, err := d.RoundTrip(joined)
+		if resp != nil {
+			resp.Header.Set("Content-Location", ref.URL().String())
+		}
+		return resp, err
 	}
 	if req.URL.Path == "/handles" {
 		var handle activityHandle

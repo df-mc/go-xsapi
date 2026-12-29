@@ -198,8 +198,7 @@ const renewTimeout = time.Minute
 // still answers, so one refusal renews the ID unless another call already has.
 func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID uuid.UUID) error {
 	err := s.writeActivity(ctx)
-	var status *internal.StatusError
-	if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden || c.reconnector == nil {
+	if !refused(err) || c.reconnector == nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, renewTimeout)
@@ -210,6 +209,9 @@ func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID u
 	case <-ctx.Done():
 		return errors.Join(err, fmt.Errorf("wait for another renewal: %w", ctx.Err()))
 	}
+	if connectionID == c.refusedID {
+		return err
+	}
 	if data := c.subscriptionData.Load(); data == nil || data.ConnectionID == connectionID {
 		s.log.Warn("activity refused; renewing the RTA connection ID", "err", err)
 		if renewErr := c.reconnector.Reconnect(ctx); renewErr != nil {
@@ -219,7 +221,17 @@ func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID u
 	if renewErr := c.reconcileSessionConnection(ctx, s); renewErr != nil {
 		return errors.Join(err, fmt.Errorf("renew connection ID: %w", renewErr))
 	}
-	return s.writeActivity(ctx)
+	err = s.writeActivity(ctx)
+	if refused(err) {
+		c.refusedID = c.subscriptionData.Load().ConnectionID
+	}
+	return err
+}
+
+// refused reports whether MPSD answered 403.
+func refused(err error) bool {
+	var status *internal.StatusError
+	return errors.As(err, &status) && status.StatusCode == http.StatusForbidden
 }
 
 // reconcileSessionConnection updates s to use the Client's current RTA

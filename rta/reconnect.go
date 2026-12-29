@@ -65,14 +65,23 @@ func (c *Conn) beginReconnect() (chan struct{}, bool) {
 	return done, true
 }
 
-// finishReconnect clears and closes the reconnect gate for waiters.
-func (c *Conn) finishReconnect(done chan struct{}) {
+// finishReconnect clears and closes the reconnect gate for waiters. If lost is
+// closed, it keeps the gate and reports false: the replacement's reader could not
+// start another reconnect while this one was running.
+func (c *Conn) finishReconnect(done, lost chan struct{}) bool {
 	c.reconnectMu.Lock()
-	if c.reconnectDone == done {
-		c.reconnectDone = nil
+	defer c.reconnectMu.Unlock()
+	if c.reconnectDone != done {
+		return true // already finished
 	}
-	c.reconnectMu.Unlock()
+	select {
+	case <-lost:
+		return false
+	default:
+	}
+	c.reconnectDone = nil
 	close(done)
+	return true
 }
 
 // startReconnect begins a background reconnect if one is not already running.
@@ -83,24 +92,19 @@ func (c *Conn) startReconnect() {
 	}
 }
 
-// Reconnect replaces the WebSocket and waits until active subscriptions are
-// restored on it with new IDs and custom data. It joins a reconnect already in progress.
+// Reconnect replaces the WebSocket and waits until active subscriptions have been
+// renewed on it with new IDs and custom data. It joins a reconnect already in progress,
+// even one that has opened its replacement. A subscription RTA refuses to renew is
+// reported to its handler, not returned here.
 func (c *Conn) Reconnect(ctx context.Context) error {
 	// See Subscribe for why a nil Conn is tolerated.
 	if c == nil {
 		return ErrUnavailable
 	}
-	if done, ok := c.beginReconnect(); ok {
-		go func() {
-			conn := c.currentConn()
-			if conn == nil {
-				c.finishReconnect(done) // nothing to replace; the next call dials
-				return
-			}
-			_ = conn.CloseNow()
-			c.runReconnect(done)
-		}()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	c.startReconnect()
 	if err := c.wait(ctx); err != nil {
 		return err
 	}
@@ -123,7 +127,7 @@ func (c *Conn) reconnect() {
 // outage nor a socket that keeps dropping mid-handshake ends the attempt: the
 // subscriptions stay owned by the reconnect until it lands or the Conn closes.
 func (c *Conn) runReconnect(done chan struct{}) {
-	defer c.finishReconnect(done)
+	defer c.finishReconnect(done, nil)
 
 	c.log.Info("re-establishing WebSocket connection...")
 
@@ -151,9 +155,14 @@ func (c *Conn) runReconnect(done chan struct{}) {
 			c.deactivateAll(subscriptions)
 			return struct{}{}, nil
 		}
+		old := c.conn
 		c.conn = conn
 		c.connMu.Unlock()
-		go c.read(conn)
+		if old != nil {
+			_ = old.CloseNow() // a requested reconnect replaces a working socket
+		}
+		lost := make(chan struct{})
+		go c.read(conn, lost)
 
 		// A resubscribe that times out is terminal, so do not start one on a silent socket.
 		if err := c.ping(c.ctx, conn); err != nil {
@@ -168,7 +177,7 @@ func (c *Conn) runReconnect(done chan struct{}) {
 		}
 
 		c.log.Info("resubscribing existing subscriptions...", slog.Int("count", len(subscriptions)))
-		if !c.resubscribe(subscriptions) {
+		if !c.resubscribe(subscriptions) && c.finishReconnect(done, lost) {
 			return struct{}{}, nil
 		}
 		return struct{}{}, errConnectionInterrupted

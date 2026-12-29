@@ -797,6 +797,59 @@ func TestReconnectDuringSubscribeRenewsSubscription(t *testing.T) {
 	}
 }
 
+// A replacement lost while its subscriptions are being restored must be replaced
+// too: its reader cannot start a reconnect while one is running.
+func TestReconnectReplacesSocketLostDuringRestore(t *testing.T) {
+	shortBackoff(t)
+	srv := newConnTestServer(t)
+	defer srv.Close()
+	conn := srv.Dial(t)
+	defer conn.Close()
+
+	h := newBlockingSubscribeHandler(2)
+	sub := NewSubscription("test-resource", h)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := conn.Subscribe(ctx, sub); err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- conn.Reconnect(ctx) }()
+	<-h.entered
+	_ = conn.currentConn().CloseNow()
+	waitAtomicUint32(t, &srv.closeCount, 2, "closed sockets")
+	time.Sleep(20 * time.Millisecond) // let the reader see the loss
+	close(h.unblock)
+	if err := <-done; err != nil {
+		t.Fatalf("Reconnect returned error: %v", err)
+	}
+	if got := srv.dialCount.Load(); got != 3 {
+		t.Fatalf("dial count = %d, want 3", got)
+	}
+	if err := conn.ping(ctx, conn.currentConn()); err != nil {
+		t.Fatalf("current socket is dead: %v", err)
+	}
+}
+
+// A caller that has already given up must not cost other users of the Conn their socket.
+func TestReconnectWithCanceledContextKeepsSocket(t *testing.T) {
+	srv := newConnTestServer(t)
+	defer srv.Close()
+	conn := srv.Dial(t)
+	defer conn.Close()
+
+	sub := NewSubscription("test-resource", nil)
+	if err := conn.Subscribe(context.Background(), sub); err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := conn.Reconnect(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Reconnect = %v, want %v", err, context.Canceled)
+	}
+	assertAtomicUint32Stays(t, &srv.dialCount, 1, "dial count")
+}
+
 type errorCountingHandler struct {
 	NopSubscriptionHandler
 	errors atomic.Uint32

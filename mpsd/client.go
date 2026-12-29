@@ -12,6 +12,7 @@ import (
 	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/rta"
 	"github.com/df-mc/go-xsapi/v2/xal/xsts"
+	"github.com/google/uuid"
 )
 
 // New returns a new [Client] using the provided components. If conn implements
@@ -64,6 +65,9 @@ type Client struct {
 	// renewSlot admits one refused activity at a time, so a renewal cannot
 	// replace the connection ID another refused activity is being retried with.
 	renewSlot chan struct{}
+	// refusedID is a renewed connection ID whose activity was refused as well, so
+	// renewing it again would not help. It is guarded by renewSlot.
+	refusedID uuid.UUID
 
 	sessions   map[string]*Session
 	sessionsMu sync.RWMutex
