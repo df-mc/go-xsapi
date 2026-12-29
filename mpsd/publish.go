@@ -213,7 +213,8 @@ func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID u
 	case <-ctx.Done():
 		return errors.Join(err, fmt.Errorf("wait for another renewal: %w", ctx.Err()))
 	}
-	if c.subscriptionData.Load().ConnectionID == connectionID {
+	renew := c.subscriptionData.Load().ConnectionID == connectionID
+	if renew {
 		if time.Since(c.uselessRenewal) < renewPause {
 			return err
 		}
@@ -226,7 +227,7 @@ func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID u
 		return errors.Join(err, fmt.Errorf("move to renewed connection ID: %w", moveErr))
 	}
 	err = s.writeActivity(ctx)
-	if refused(err) {
+	if renew && refused(err) {
 		c.uselessRenewal = time.Now()
 	}
 	return err

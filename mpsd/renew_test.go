@@ -128,6 +128,58 @@ func TestLastingRefusalPausesRenewal(t *testing.T) {
 	}
 }
 
+// A renewed socket that drops while sessions move must be replaced, and the sessions moved again.
+func TestRenewedSocketLostDuringMove(t *testing.T) {
+	xbox := newFakeXbox(t)
+	client, _ := xbox.client(t)
+	open := mustPublish(t, client, "OPEN")
+	xbox.dropConnections()
+	var once sync.Once
+	xbox.beforeWrite = func(name string) {
+		if name == "OPEN" {
+			once.Do(func() {
+				xbox.closeLastSocket()
+				time.Sleep(50 * time.Millisecond) // let the client see the loss
+			})
+		}
+	}
+	_, _ = publish(t, client, "NEW") // may fail, as its connection ID is lost
+	waitFor(t, "the open session to reach a live connection ID", func() bool { return xbox.onLiveConnection(open) })
+}
+
+// A renewal that RTA answers without a connection ID must leave open sessions alone.
+func TestMalformedRenewalKeepsSessions(t *testing.T) {
+	xbox := newFakeXbox(t)
+	client, _ := xbox.client(t)
+	open := mustPublish(t, client, "OPEN")
+	xbox.dropConnections()
+	xbox.malformed.Store(true)
+	if _, err := publish(t, client, "NEW"); err == nil {
+		t.Fatal("Publish succeeded, want an error")
+	}
+	select {
+	case <-open.Context().Done():
+		t.Error("the open session was closed")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// A refusal after the ID changed by itself says nothing about renewing, so it must not pause it.
+func TestRefusalWithoutRenewalDoesNotPause(t *testing.T) {
+	xbox := newFakeXbox(t)
+	client, _ := xbox.client(t)
+	xbox.refused = "REFUSED"
+	xbox.beforeHandle = func(name string, attempt int) {
+		if name == "REFUSED" && attempt == 1 {
+			_ = client.handler.HandleSubscribe(fmt.Appendf(nil, `{"ConnectionId":%q}`, uuid.New()))
+		}
+	}
+	if _, err := publish(t, client, "REFUSED"); err == nil || xbox.dials.Load() != 1 {
+		t.Fatalf("Publish error = %v after %d dials, want an error after 1", err, xbox.dials.Load())
+	}
+	mustPublish(t, client, "NEXT") // the ID above is not live, so this must renew
+}
+
 func TestOtherFailureDoesNotRenew(t *testing.T) {
 	xbox := newFakeXbox(t)
 	client, _ := xbox.client(t)
@@ -210,21 +262,42 @@ func TestReplacedSubscriptionKeepsSessions(t *testing.T) {
 		t.Error("session left the renewed connection ID")
 	}
 	replaced.HandleError(net.ErrClosed)
+	xbox.resync(t)
 	select {
 	case <-s.Context().Done():
 		t.Error("session was closed")
 	case <-time.After(50 * time.Millisecond):
 	}
+	if got := xbox.reads.Load(); got != 0 {
+		t.Errorf("a resync of the shared connection read %d sessions, want 0", got)
+	}
 }
 
-// Closing the client must close a renewed connection, whichever finishes first.
+// A call that picked up the old connection just before a renewal closed it must use the new one.
+func TestSubscribeDuringRenewalUsesNewConnection(t *testing.T) {
+	client := newJoinTestClient(nil, uuid.New())
+	working := client.rta
+	client.rta = rta.NewProvider(subscriberFunc(func(context.Context, *rta.Subscription) error {
+		client.linkMu.Lock()
+		defer client.linkMu.Unlock()
+		client.rta, client.subscription = working, rta.NewSubscription(resourceURI, nil)
+		return net.ErrClosed
+	}), nil)
+	if _, err := client.subscribe(t.Context()); err != nil {
+		t.Fatalf("subscribe returned error: %v", err)
+	}
+}
+
+// A renewal must close the connection of the one before, and closing the client the last one.
 func TestCloseClosesRenewedConnection(t *testing.T) {
 	for _, during := range []bool{false, true} {
 		t.Run(fmt.Sprintf("during renewal %v", during), func(t *testing.T) {
 			xbox := newFakeXbox(t)
 			client, _ := xbox.client(t)
-			mustPublish(t, client, "OPEN")
-			xbox.dropConnections()
+			for _, name := range []string{"OPEN", "FIRST RENEWAL"} {
+				mustPublish(t, client, name)
+				xbox.dropConnections()
+			}
 			dial := client.dialRTA
 			client.dialRTA = func(ctx context.Context) (*rta.Conn, error) {
 				conn, err := dial(ctx)
@@ -252,12 +325,16 @@ type fakeXbox struct {
 	refusal      int                            // status of a refusal
 	beforeHandle func(name string, attempt int) // runs before an activity is judged
 
-	dials, open atomic.Int32
+	beforeWrite func(name string) // runs before a session is written
+	malformed   atomic.Bool       // leave the connection ID out of subscribe replies
+
+	dials, open, reads atomic.Int32
 
 	mu          sync.Mutex
 	live        map[uuid.UUID]bool
 	connections map[string]uuid.UUID // by session name
 	attempts    map[string]int       // by session name
+	first, last *websocket.Conn      // the oldest and newest socket
 }
 
 func newFakeXbox(t *testing.T) *fakeXbox {
@@ -288,6 +365,10 @@ func (x *fakeXbox) RoundTrip(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		req.URL.Scheme, req.URL.Host = "http", x.server.Listener.Addr().String()
 		return http.DefaultTransport.RoundTrip(req)
+	}
+	if req.Method == http.MethodGet {
+		x.reads.Add(1)
+		return testResponse(req, http.StatusNotModified, "")
 	}
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
@@ -323,6 +404,9 @@ func (x *fakeXbox) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := json.Unmarshal(body, &changes); err != nil {
 		return nil, err
 	}
+	if x.beforeWrite != nil {
+		x.beforeWrite(ref.Name)
+	}
 	if member := changes.Members["me"]; member != nil {
 		x.mu.Lock()
 		x.connections[ref.Name] = member.Properties.System.Connection
@@ -345,6 +429,12 @@ func (x *fakeXbox) serveRTA(w http.ResponseWriter, r *http.Request) {
 	}
 	x.dials.Add(1)
 	x.open.Add(1)
+	x.mu.Lock()
+	x.last = conn
+	if x.first == nil {
+		x.first = conn
+	}
+	x.mu.Unlock()
 	var ids []uuid.UUID
 	defer func() {
 		_ = conn.CloseNow()
@@ -363,7 +453,7 @@ func (x *fakeXbox) serveRTA(w http.ResponseWriter, r *http.Request) {
 		reply := []any{message[0], message[1], rta.StatusOK}
 		if string(message[0]) == "1" { // subscribe
 			reply = []any{message[0], message[1], rta.StatusOK, id, struct{}{}}
-			if string(message[2]) == fmt.Sprintf("%q", resourceURI) {
+			if string(message[2]) == fmt.Sprintf("%q", resourceURI) && !x.malformed.Load() {
 				connectionID := uuid.New()
 				ids = append(ids, connectionID)
 				x.mu.Lock()
@@ -383,6 +473,21 @@ func (x *fakeXbox) dropConnections() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	clear(x.live)
+}
+
+// resync tells the shared connection that it may have missed events.
+func (x *fakeXbox) resync(t *testing.T) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if err := wsjson.Write(t.Context(), x.first, []any{4}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (x *fakeXbox) closeLastSocket() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	_ = x.last.CloseNow()
 }
 
 func (x *fakeXbox) connection(s *Session) uuid.UUID {
