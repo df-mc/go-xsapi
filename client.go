@@ -481,6 +481,13 @@ func (r lazyRTA) Unsubscribe(ctx context.Context, sub *rta.Subscription) error {
 	return conn.Unsubscribe(ctx, sub)
 }
 
+// Reconnect replaces the current RTA connection's WebSocket.
+func (r lazyRTA) Reconnect(ctx context.Context) error {
+	return r.client.RTA().Reconnect(ctx)
+}
+
+var _ rta.Reconnector = lazyRTA{}
+
 // RequestOption specifies an option to be applied to an outgoing HTTP request.
 //
 // Callers may accept multiple RequestOptions as a variadic or slice parameter.

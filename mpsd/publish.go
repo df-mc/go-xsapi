@@ -159,7 +159,7 @@ func (c *Client) createSession(ctx context.Context, ref SessionReference, resp *
 		),
 	)
 
-	if err := s.writeActivity(ctx); err != nil {
+	if err := c.publishActivity(ctx, s); err != nil {
 		err = fmt.Errorf("write activity handle: %w", err)
 		if err2 := s.Close(); err2 != nil {
 			err = errors.Join(err, fmt.Errorf("close session: %w", err2))
@@ -185,6 +185,25 @@ func (c *Client) createSession(ctx context.Context, ref SessionReference, resp *
 	}
 
 	return s, nil
+}
+
+// publishActivity writes the activity handle for s. MPSD refuses it when the
+// member's connection ID is dead, which can happen while the RTA socket still
+// answers, so one refusal renews the ID.
+func (c *Client) publishActivity(ctx context.Context, s *Session) error {
+	err := s.writeActivity(ctx)
+	var status *internal.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden || c.reconnector == nil {
+		return err
+	}
+	s.log.Warn("activity refused; renewing the RTA connection ID", "err", err)
+	if renewErr := c.reconnector.Reconnect(ctx); renewErr != nil {
+		return errors.Join(err, fmt.Errorf("reconnect RTA: %w", renewErr))
+	}
+	if renewErr := c.reconcileSessionConnection(ctx, s); renewErr != nil {
+		return errors.Join(err, fmt.Errorf("renew connection ID: %w", renewErr))
+	}
+	return s.writeActivity(ctx)
 }
 
 // reconcileSessionConnection updates s to use the Client's current RTA

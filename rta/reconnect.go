@@ -82,6 +82,28 @@ func (c *Conn) startReconnect() {
 	}
 }
 
+// Reconnect replaces the WebSocket and waits until active subscriptions are
+// restored on it with new IDs and custom data. It joins a reconnect already in progress.
+func (c *Conn) Reconnect(ctx context.Context) error {
+	// See Subscribe for why a nil Conn is tolerated.
+	if c == nil {
+		return ErrUnavailable
+	}
+	if done, ok := c.beginReconnect(); ok {
+		c.connMu.RLock()
+		conn := c.conn
+		c.connMu.RUnlock()
+		if conn != nil {
+			_ = conn.CloseNow()
+		}
+		go c.runReconnect(done)
+	}
+	if err := c.wait(ctx); err != nil {
+		return err
+	}
+	return context.Cause(c.ctx) // nil unless the Conn was closed
+}
+
 // reconnect re-establishes the WebSocket connection. Only one reconnect may
 // run at a time. Concurrent calls after the first are no-ops. It keeps retrying
 // until the connection is back or the Conn is closed.

@@ -14,7 +14,8 @@ import (
 	"github.com/df-mc/go-xsapi/v2/xal/xsts"
 )
 
-// New returns a new [Client] using the provided components.
+// New returns a new [Client] using the provided components. If conn implements
+// [rta.Reconnector], the Client renews a connection ID that MPSD has dropped.
 func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
@@ -27,6 +28,7 @@ func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *sl
 
 		sessions: make(map[string]*Session),
 	}
+	c.reconnector, _ = conn.(rta.Reconnector)
 	c.subscription = rta.NewSubscription(resourceURI, &subscriptionHandler{
 		Client: c,
 		log:    c.log.With("src", "subscription handler"),
@@ -38,7 +40,8 @@ func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *sl
 type Client struct {
 	client *http.Client
 
-	rta rta.Provider
+	rta         rta.Provider
+	reconnector rta.Reconnector // nil if the RTA provider cannot reconnect
 
 	userInfo xsts.UserInfo
 	log      *slog.Logger

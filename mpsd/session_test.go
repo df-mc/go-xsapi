@@ -981,6 +981,124 @@ func TestSubscriptionHandlerCallbackRunsAfterReconcileLock(t *testing.T) {
 	}
 }
 
+// MPSD refuses an activity whose member has a dead connection ID, so Publish must renew the ID once.
+func TestPublishRenewsConnectionWhenActivityRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int  // handle response while the connection is refused
+		persistent bool // the refusal has another cause, so renewing does not help
+		reconnects int
+		wantErr    bool
+	}{
+		{name: "dead connection", status: http.StatusForbidden, reconnects: 1},
+		{name: "refused for another reason", status: http.StatusForbidden, persistent: true, reconnects: 1, wantErr: true},
+		{name: "other failure", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dead := uuid.New()
+			directory := &connectionDirectory{dead: dead, status: tc.status, persistent: tc.persistent, connections: map[string]uuid.UUID{}}
+			provider := &reconnectingProvider{id: dead}
+			client := New(&http.Client{Transport: directory}, provider, xsts.UserInfo{XUID: "1"}, slog.New(slog.DiscardHandler))
+			provider.client = client
+
+			ref := SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "OTHER"}
+			other := &Session{client: client, ref: ref, log: client.log, h: NopHandler{}, closed: make(chan struct{})}
+			client.sessions[ref.URL().String()] = other
+
+			session, err := client.Publish(context.Background(), SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "NEW"}, PublishConfig{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Publish error = %v, want error %v", err, tc.wantErr)
+			}
+			if provider.reconnects != tc.reconnects {
+				t.Fatalf("reconnects = %d, want %d", provider.reconnects, tc.reconnects)
+			}
+			if other.Context().Err() != nil {
+				t.Fatal("renewing the connection closed another session")
+			}
+			if tc.wantErr {
+				return
+			}
+			for _, s := range []*Session{session, other} {
+				if got := directory.connections[s.ref.URL().String()]; got != provider.id {
+					t.Fatalf("session %s has connection %s, want the renewed %s", s.ref.Name, got, provider.id)
+				}
+			}
+		})
+	}
+}
+
+// connectionDirectory is an MPSD that refuses activities of sessions on a dead connection ID.
+type connectionDirectory struct {
+	dead        uuid.UUID
+	status      int
+	persistent  bool
+	mu          sync.Mutex
+	connections map[string]uuid.UUID // by session URL
+}
+
+func (d *connectionDirectory) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	respond := func(status int, body string) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(bytes.NewBufferString(body)), Header: make(http.Header), Request: req}, nil
+	}
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	if req.URL.Path == "/handles" {
+		var handle activityHandle
+		if err := json.Unmarshal(body, &handle); err != nil {
+			return nil, err
+		}
+		if d.persistent || d.connections[handle.SessionReference.URL().String()] == d.dead {
+			return respond(d.status, "")
+		}
+		return respond(http.StatusCreated, "")
+	}
+	var changes SessionDescription
+	if err := json.Unmarshal(body, &changes); err != nil {
+		return nil, err
+	}
+	if member := changes.Members["me"]; member != nil {
+		d.connections[req.URL.String()] = member.Properties.System.Connection
+	}
+	if req.Header.Get("If-None-Match") == "*" {
+		return respond(http.StatusCreated, string(body))
+	}
+	return respond(http.StatusOK, string(body))
+}
+
+// reconnectingProvider gives the client a new connection ID on each Reconnect, as RTA does.
+type reconnectingProvider struct {
+	client     *Client
+	id         uuid.UUID
+	reconnects int
+}
+
+func (p *reconnectingProvider) Subscribe(context.Context, *rta.Subscription) error {
+	if p.client.subscriptionData.Load() != nil {
+		return nil
+	}
+	return p.subscribed()
+}
+
+func (p *reconnectingProvider) Unsubscribe(context.Context, *rta.Subscription) error { return nil }
+
+func (p *reconnectingProvider) Reconnect(context.Context) error {
+	p.reconnects++
+	p.id = uuid.New()
+	return p.subscribed()
+}
+
+func (p *reconnectingProvider) subscribed() error {
+	custom, err := json.Marshal(subscriptionData{ConnectionID: p.id})
+	if err != nil {
+		return err
+	}
+	return (&subscriptionHandler{Client: p.client, log: p.client.log}).HandleSubscribe(custom)
+}
+
 type sessionChangeFunc func(*Session)
 
 func (f sessionChangeFunc) HandleSessionChange(session *Session) {

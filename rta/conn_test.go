@@ -685,6 +685,46 @@ func TestStalledReplacementIsRetried(t *testing.T) {
 	}
 }
 
+// A forced reconnect must move subscriptions to a new socket without reporting them lost.
+func TestReconnectRenewsSubscriptions(t *testing.T) {
+	srv := newConnTestServer(t)
+	defer srv.Close()
+	conn := srv.Dial(t)
+
+	h := &errorCountingHandler{}
+	sub := NewSubscription("test-resource", h)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := conn.Subscribe(ctx, sub); err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+	old := sub.ID()
+
+	if err := conn.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect returned error: %v", err)
+	}
+	if !sub.Active() || sub.ID() == old {
+		t.Fatalf("subscription active = %v with ID %d, want a new ID after %d", sub.Active(), sub.ID(), old)
+	}
+	waitAtomicUint32(t, &srv.closeCount, 1, "closed sockets")
+	assertAtomicUint32Stays(t, &srv.dialCount, 2, "dial count")
+	if got := h.errors.Load(); got != 0 {
+		t.Fatalf("subscription reported lost %d times", got)
+	}
+
+	_ = conn.Close()
+	if err := conn.Reconnect(ctx); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Reconnect on a closed Conn = %v, want %v", err, net.ErrClosed)
+	}
+}
+
+type errorCountingHandler struct {
+	NopSubscriptionHandler
+	errors atomic.Uint32
+}
+
+func (h *errorCountingHandler) HandleError(error) { h.errors.Add(1) }
+
 // A socket that answers pings must stay in use.
 func TestRespondingWebSocketIsKept(t *testing.T) {
 	srv := newConnTestServer(t)

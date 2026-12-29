@@ -99,6 +99,12 @@ type Unsubscriber interface {
 	Unsubscribe(ctx context.Context, sub *Subscription) error
 }
 
+// Reconnector is the part of [rta.Conn] that replaces a socket on request. A
+// [Provider] may implement it so services can renew a subscription Xbox dropped.
+type Reconnector interface {
+	Reconnect(ctx context.Context) error
+}
+
 // Subscribe attempts to subscribe using a caller-owned Subscription. It is
 // useful for services that need to preserve the same subscription object across
 // reconnects.
