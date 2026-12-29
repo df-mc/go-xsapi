@@ -685,178 +685,6 @@ func TestStalledReplacementIsRetried(t *testing.T) {
 	}
 }
 
-// A forced reconnect must move subscriptions to a new socket without reporting them lost.
-func TestReconnectRenewsSubscriptions(t *testing.T) {
-	srv := newConnTestServer(t)
-	defer srv.Close()
-	conn := srv.Dial(t)
-
-	h := &errorCountingHandler{}
-	sub := NewSubscription("test-resource", h)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := conn.Subscribe(ctx, sub); err != nil {
-		t.Fatalf("Subscribe returned error: %v", err)
-	}
-	old := sub.ID()
-
-	if err := conn.Reconnect(ctx); err != nil {
-		t.Fatalf("Reconnect returned error: %v", err)
-	}
-	if !sub.Active() || sub.ID() == old {
-		t.Fatalf("subscription active = %v with ID %d, want a new ID after %d", sub.Active(), sub.ID(), old)
-	}
-	waitAtomicUint32(t, &srv.closeCount, 1, "closed sockets")
-	assertAtomicUint32Stays(t, &srv.dialCount, 2, "dial count")
-	if got := h.errors.Load(); got != 0 {
-		t.Fatalf("subscription reported lost %d times", got)
-	}
-
-	_ = conn.Close()
-	if err := conn.Reconnect(ctx); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("Reconnect on a closed Conn = %v, want %v", err, net.ErrClosed)
-	}
-}
-
-// A refusal that passes must not report a subscription lost during a reconnect.
-func TestReconnectRetriesTemporaryRefusal(t *testing.T) {
-	for name, status := range map[string]int32{"throttled": StatusThrottled, "service unavailable": StatusServiceUnavailable} {
-		t.Run(name, func(t *testing.T) {
-			shortBackoff(t)
-			srv := newConnTestServer(t)
-			defer srv.Close()
-			conn := srv.Dial(t)
-			defer conn.Close()
-
-			lost := make(chan error, 1)
-			sub := NewSubscription("test-resource", lostHandler{lost: lost})
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			if err := conn.Subscribe(ctx, sub); err != nil {
-				t.Fatalf("Subscribe returned error: %v", err)
-			}
-
-			srv.refuseNextSubscribe.Store(status)
-			if err := conn.Reconnect(ctx); err != nil {
-				t.Fatalf("Reconnect returned error: %v", err)
-			}
-			if srv.refuseNextSubscribe.Load() != StatusOK {
-				t.Fatal("no subscribe was refused")
-			}
-			if !sub.Active() {
-				t.Fatalf("subscription reported lost: %v", <-lost)
-			}
-		})
-	}
-}
-
-type lostHandler struct {
-	NopSubscriptionHandler
-	lost chan error
-}
-
-func (h lostHandler) HandleError(err error) { h.lost <- err }
-
-// A Subscribe whose socket is replaced before it returns must end up on the new socket.
-func TestReconnectDuringSubscribeRenewsSubscription(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		other bool // another subscription makes the reconnect dial
-	}{{"alone", false}, {"with another subscription", true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newConnTestServer(t)
-			defer srv.Close()
-			conn := srv.Dial(t)
-			defer conn.Close()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			if tc.other {
-				if err := conn.Subscribe(ctx, NewSubscription("other-resource", nil)); err != nil {
-					t.Fatalf("Subscribe returned error: %v", err)
-				}
-			}
-			h := newBlockingSubscribeHandler(1)
-			sub := NewSubscription("test-resource", h)
-			done := make(chan error, 1)
-			go func() { done <- conn.Subscribe(ctx, sub) }()
-			<-h.entered
-			old := sub.ID()
-			if err := conn.Reconnect(ctx); err != nil {
-				t.Fatalf("Reconnect returned error: %v", err)
-			}
-			close(h.unblock)
-			if err := <-done; err != nil {
-				t.Fatalf("Subscribe returned error: %v", err)
-			}
-			if !sub.Active() || sub.ID() == old {
-				t.Fatalf("subscription active = %v with ID %d, want a new ID after %d", sub.Active(), sub.ID(), old)
-			}
-			assertAtomicUint32Stays(t, &srv.dialCount, 2, "dial count")
-		})
-	}
-}
-
-// A replacement lost while its subscriptions are being restored must be replaced
-// too: its reader cannot start a reconnect while one is running.
-func TestReconnectReplacesSocketLostDuringRestore(t *testing.T) {
-	shortBackoff(t)
-	srv := newConnTestServer(t)
-	defer srv.Close()
-	conn := srv.Dial(t)
-	defer conn.Close()
-
-	h := newBlockingSubscribeHandler(2)
-	sub := NewSubscription("test-resource", h)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := conn.Subscribe(ctx, sub); err != nil {
-		t.Fatalf("Subscribe returned error: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- conn.Reconnect(ctx) }()
-	<-h.entered
-	_ = conn.currentConn().CloseNow()
-	waitAtomicUint32(t, &srv.closeCount, 2, "closed sockets")
-	time.Sleep(20 * time.Millisecond) // let the reader see the loss
-	close(h.unblock)
-	if err := <-done; err != nil {
-		t.Fatalf("Reconnect returned error: %v", err)
-	}
-	if got := srv.dialCount.Load(); got != 3 {
-		t.Fatalf("dial count = %d, want 3", got)
-	}
-	if err := conn.ping(ctx, conn.currentConn()); err != nil {
-		t.Fatalf("current socket is dead: %v", err)
-	}
-}
-
-// A caller that has already given up must not cost other users of the Conn their socket.
-func TestReconnectWithCanceledContextKeepsSocket(t *testing.T) {
-	srv := newConnTestServer(t)
-	defer srv.Close()
-	conn := srv.Dial(t)
-	defer conn.Close()
-
-	sub := NewSubscription("test-resource", nil)
-	if err := conn.Subscribe(context.Background(), sub); err != nil {
-		t.Fatalf("Subscribe returned error: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := conn.Reconnect(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Reconnect = %v, want %v", err, context.Canceled)
-	}
-	assertAtomicUint32Stays(t, &srv.dialCount, 1, "dial count")
-}
-
-type errorCountingHandler struct {
-	NopSubscriptionHandler
-	errors atomic.Uint32
-}
-
-func (h *errorCountingHandler) HandleError(error) { h.errors.Add(1) }
-
 // A socket that answers pings must stay in use.
 func TestRespondingWebSocketIsKept(t *testing.T) {
 	srv := newConnTestServer(t)
@@ -998,12 +826,10 @@ type connTestServer struct {
 	subscribeCount    atomic.Uint32
 	unsubscribeCount  atomic.Uint32
 	unsubscribeStatus atomic.Int32
-	// refuseNextSubscribe is the status the next subscribe fails with, unless StatusOK.
-	refuseNextSubscribe atomic.Int32
-	closeSubscribeID    atomic.Uint32
-	closeSubscribeMin   atomic.Uint32
-	closeUnsubscribe    atomic.Bool
-	closeAfterUnsub     atomic.Bool
+	closeSubscribeID  atomic.Uint32
+	closeSubscribeMin atomic.Uint32
+	closeUnsubscribe  atomic.Bool
+	closeAfterUnsub   atomic.Bool
 	// rejectDials refuses WebSocket upgrades, simulating a service outage.
 	rejectDials   atomic.Bool
 	rejectedDials atomic.Uint32
@@ -1126,12 +952,6 @@ func (s *connTestServer) handle(w http.ResponseWriter, r *http.Request) {
 			if s.closeSubscribeID.Load() == id {
 				_ = conn.Close(websocket.StatusGoingAway, "test close")
 				return
-			}
-			if status := s.refuseNextSubscribe.Swap(StatusOK); status != StatusOK {
-				if err := wsjson.Write(context.Background(), conn, []any{typeSubscribe, seq, status}); err != nil {
-					return
-				}
-				continue
 			}
 			if err := wsjson.Write(context.Background(), conn, []any{
 				typeSubscribe,

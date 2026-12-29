@@ -45,7 +45,6 @@ func (c *Conn) takeSubscriptionsForReconnect() (resubscribe []*Subscription) {
 		}
 	}
 	clear(c.subscriptions)
-	c.takenConn = c.currentConn()
 	return resubscribe
 }
 
@@ -65,23 +64,14 @@ func (c *Conn) beginReconnect() (chan struct{}, bool) {
 	return done, true
 }
 
-// finishReconnect clears and closes the reconnect gate for waiters. If lost is
-// closed, it keeps the gate and reports false: the replacement's reader could not
-// start another reconnect while this one was running.
-func (c *Conn) finishReconnect(done, lost chan struct{}) bool {
+// finishReconnect clears and closes the reconnect gate for waiters.
+func (c *Conn) finishReconnect(done chan struct{}) {
 	c.reconnectMu.Lock()
-	defer c.reconnectMu.Unlock()
-	if c.reconnectDone != done {
-		return true // already finished
+	if c.reconnectDone == done {
+		c.reconnectDone = nil
 	}
-	select {
-	case <-lost:
-		return false
-	default:
-	}
-	c.reconnectDone = nil
+	c.reconnectMu.Unlock()
 	close(done)
-	return true
 }
 
 // startReconnect begins a background reconnect if one is not already running.
@@ -90,25 +80,6 @@ func (c *Conn) startReconnect() {
 	if ok {
 		go c.runReconnect(done)
 	}
-}
-
-// Reconnect replaces the WebSocket and waits until active subscriptions have been
-// renewed on it with new IDs and custom data. It joins a reconnect already in progress,
-// even one that has opened its replacement. A subscription RTA refuses to renew is
-// reported to its handler, not returned here.
-func (c *Conn) Reconnect(ctx context.Context) error {
-	// See Subscribe for why a nil Conn is tolerated.
-	if c == nil {
-		return ErrUnavailable
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	c.startReconnect()
-	if err := c.wait(ctx); err != nil {
-		return err
-	}
-	return context.Cause(c.ctx) // nil unless the Conn was closed
 }
 
 // reconnect re-establishes the WebSocket connection. Only one reconnect may
@@ -127,7 +98,7 @@ func (c *Conn) reconnect() {
 // outage nor a socket that keeps dropping mid-handshake ends the attempt: the
 // subscriptions stay owned by the reconnect until it lands or the Conn closes.
 func (c *Conn) runReconnect(done chan struct{}) {
-	defer c.finishReconnect(done, nil)
+	defer c.finishReconnect(done)
 
 	c.log.Info("re-establishing WebSocket connection...")
 
@@ -155,14 +126,9 @@ func (c *Conn) runReconnect(done chan struct{}) {
 			c.deactivateAll(subscriptions)
 			return struct{}{}, nil
 		}
-		old := c.conn
 		c.conn = conn
 		c.connMu.Unlock()
-		if old != nil {
-			_ = old.CloseNow() // a requested reconnect replaces a working socket
-		}
-		lost := make(chan struct{})
-		go c.read(conn, lost)
+		go c.read(conn)
 
 		// A resubscribe that times out is terminal, so do not start one on a silent socket.
 		if err := c.ping(c.ctx, conn); err != nil {
@@ -177,7 +143,7 @@ func (c *Conn) runReconnect(done chan struct{}) {
 		}
 
 		c.log.Info("resubscribing existing subscriptions...", slog.Int("count", len(subscriptions)))
-		if !c.resubscribe(subscriptions) && c.finishReconnect(done, lost) {
+		if !c.resubscribe(subscriptions) {
 			return struct{}{}, nil
 		}
 		return struct{}{}, errConnectionInterrupted
@@ -204,8 +170,7 @@ func (c *Conn) deactivateAll(subscriptions []*Subscription) {
 }
 
 // resubscribe re-establishes all subscriptions inherited from the previous
-// WebSocket connection. Each subscription has 15 seconds, in which refusals that
-// may pass are retried.
+// WebSocket connection. Each re-subscribe attempt has a timeout of 15 seconds.
 // Terminal subscription failures are reported via [SubscriptionHandler.HandleError].
 // It reports whether any subscription was interrupted by a lost connection and
 // should be retried by another reconnect attempt.
@@ -222,18 +187,9 @@ func (c *Conn) resubscribe(subscriptions []*Subscription) (interrupted bool) {
 
 			ctx, cancel := context.WithTimeout(c.ctx, time.Second*15)
 			defer cancel()
-			_, err := backoff.Retry(ctx, func() (struct{}, error) {
-				subscription.opMu.Lock()
-				defer subscription.opMu.Unlock()
-				_, err := c.subscribe(ctx, subscription)
-				if err != nil && !temporaryRefusal(err) {
-					err = backoff.Permanent(err)
-				}
-				return struct{}{}, err
-			}, backoff.WithBackOff(c.dialer.backoff()), backoff.WithMaxElapsedTime(0))
-			if retryErr := backoff.AsRetryError(err); retryErr != nil {
-				err = retryErr.LastErr
-			}
+			subscription.opMu.Lock()
+			err := c.subscribe(ctx, subscription)
+			subscription.opMu.Unlock()
 			if err != nil {
 				if err == errConnectionInterrupted {
 					c.trackSubscription(subscription)
@@ -263,10 +219,4 @@ func (c *Conn) resubscribe(subscriptions []*Subscription) (interrupted bool) {
 		slog.Int("total", len(subscriptions)),
 	)
 	return interruptedSubscription.Load()
-}
-
-// temporaryRefusal reports whether err is a status RTA may lift without a new socket.
-func temporaryRefusal(err error) bool {
-	status, ok := err.(*UnexpectedStatusError)
-	return ok && (status.Code == StatusThrottled || status.Code == StatusServiceUnavailable)
 }

@@ -189,16 +189,20 @@ func (c *Client) createSession(ctx context.Context, ref SessionReference, connec
 	return s, nil
 }
 
-// renewTimeout bounds the retry of a refused activity: RTA redials for as long as
-// its outage lasts, and the caller's context may have no deadline.
+// renewTimeout bounds the renewal and retry of a refused activity, as the caller's
+// context may have no deadline.
 const renewTimeout = time.Minute
+
+// renewPause spaces out renewals that do not help, as a refusal can have another
+// cause, such as a missing privilege.
+const renewPause = time.Minute
 
 // publishActivity writes the activity handle for s, whose member has connectionID.
 // MPSD refuses it when that ID is dead, which can happen while the RTA socket
 // still answers, so one refusal renews the ID unless another call already has.
 func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID uuid.UUID) error {
 	err := s.writeActivity(ctx)
-	if !refused(err) || c.reconnector == nil {
+	if !refused(err) {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, renewTimeout)
@@ -209,21 +213,21 @@ func (c *Client) publishActivity(ctx context.Context, s *Session, connectionID u
 	case <-ctx.Done():
 		return errors.Join(err, fmt.Errorf("wait for another renewal: %w", ctx.Err()))
 	}
-	if connectionID == c.refusedID {
-		return err
-	}
-	if data := c.subscriptionData.Load(); data == nil || data.ConnectionID == connectionID {
+	if c.subscriptionData.Load().ConnectionID == connectionID {
+		if time.Since(c.uselessRenewal) < renewPause {
+			return err
+		}
 		s.log.Warn("activity refused; renewing the RTA connection ID", "err", err)
-		if renewErr := c.reconnector.Reconnect(ctx); renewErr != nil {
-			return errors.Join(err, fmt.Errorf("reconnect RTA: %w", renewErr))
+		if renewErr := c.renewConnection(ctx); renewErr != nil {
+			return errors.Join(err, fmt.Errorf("renew connection ID: %w", renewErr))
 		}
 	}
-	if renewErr := c.reconcileSessionConnection(ctx, s); renewErr != nil {
-		return errors.Join(err, fmt.Errorf("renew connection ID: %w", renewErr))
+	if moveErr := c.reconcileSessionConnection(ctx, s); moveErr != nil {
+		return errors.Join(err, fmt.Errorf("move to renewed connection ID: %w", moveErr))
 	}
 	err = s.writeActivity(ctx)
 	if refused(err) {
-		c.refusedID = c.subscriptionData.Load().ConnectionID
+		c.uselessRenewal = time.Now()
 	}
 	return err
 }

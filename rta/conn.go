@@ -37,8 +37,7 @@ type Conn struct {
 	expectedMu sync.Mutex
 
 	subscriptions   map[uint32]*Subscription
-	takenConn       *websocket.Conn // socket whose subscriptions a reconnect last took
-	subscriptionsMu sync.RWMutex    // guards subscriptions and takenConn
+	subscriptionsMu sync.RWMutex
 	// subscriptionOpMu serializes public subscribe and unsubscribe operations so
 	// subscription state cannot change while a subscribe handshake is still running.
 	subscriptionOpMu sync.Mutex
@@ -100,12 +99,6 @@ type Unsubscriber interface {
 	Unsubscribe(ctx context.Context, sub *Subscription) error
 }
 
-// Reconnector is the part of [rta.Conn] that replaces a socket on request. A
-// [Provider] may implement it so services can renew a subscription Xbox dropped.
-type Reconnector interface {
-	Reconnect(ctx context.Context) error
-}
-
 // Subscribe attempts to subscribe using a caller-owned Subscription. It is
 // useful for services that need to preserve the same subscription object across
 // reconnects.
@@ -126,12 +119,7 @@ func (c *Conn) Subscribe(ctx context.Context, sub *Subscription) error {
 			sub.opMu.Unlock()
 			return nil
 		}
-		conn, err := c.subscribe(ctx, sub)
-		if err == nil && !c.trackNewSubscription(conn, sub) {
-			// A reconnect replaced conn without seeing sub, so its ID is dead.
-			sub.deactivate(nil)
-			err = errConnectionInterrupted
-		}
+		err := c.subscribe(ctx, sub)
 		sub.opMu.Unlock()
 		if err == errConnectionInterrupted {
 			if err := c.wait(ctx); err != nil {
@@ -143,34 +131,35 @@ func (c *Conn) Subscribe(ctx context.Context, sub *Subscription) error {
 			sub.deactivate(err)
 			return err
 		}
+		c.trackSubscription(sub)
 		return nil
 	}
 }
 
 // subscribe performs a sequenced call to subscribe to the given resource URI using
-// the provided [context.Context], and returns the socket that accepted it. The caller is
-// responsible for registering sub in the Conn's subscriptions map using [Subscription.ID].
+// the provided [context.Context]. The caller is responsible for registering the
+// returned [Subscription] in the Conn's subscriptions map using [Subscription.ID].
 //
 // This is separated from [Conn.Subscribe] because during reconnect, subscriptions
 // inherited from previous connection must be re-registered in the map without
 // duplicating the subscribe logic.
-func (c *Conn) subscribe(ctx context.Context, sub *Subscription) (*websocket.Conn, error) {
+func (c *Conn) subscribe(ctx context.Context, sub *Subscription) error {
 	h, err := c.call(ctx, operationSubscribe, []any{sub.ResourceURI()})
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	switch h.status {
 	case StatusOK:
 		if len(h.payload) < 2 {
-			return nil, &OutOfRangeError{
+			return &OutOfRangeError{
 				Payload: h.payload,
 				Index:   1,
 			}
 		}
 		var id uint32
 		if err := json.Unmarshal(h.payload[0], &id); err != nil {
-			return nil, fmt.Errorf("decode subscription ID: %w", err)
+			return fmt.Errorf("decode subscription ID: %w", err)
 		}
 		custom := slices.Clone(h.payload[1])
 		sub.activate(id, custom)
@@ -179,11 +168,11 @@ func (c *Conn) subscribe(ctx context.Context, sub *Subscription) (*websocket.Con
 			if err2 := c.unsubscribe(ctx, id); err2 != nil {
 				err = errors.Join(err, fmt.Errorf("unsubscribe: %w", err2))
 			}
-			return nil, err
+			return err
 		}
-		return h.conn, nil
+		return nil
 	default:
-		return nil, unexpectedStatusCode(h.status, h.payload)
+		return unexpectedStatusCode(h.status, h.payload)
 	}
 }
 
@@ -441,18 +430,6 @@ func (c *Conn) trackSubscription(sub *Subscription) {
 	c.subscriptionsMu.Unlock()
 }
 
-// trackNewSubscription tracks sub, which conn accepted. It reports false if a
-// reconnect has already taken conn's subscriptions.
-func (c *Conn) trackNewSubscription(conn *websocket.Conn, sub *Subscription) bool {
-	c.subscriptionsMu.Lock()
-	defer c.subscriptionsMu.Unlock()
-	if conn == c.takenConn || conn != c.currentConn() {
-		return false
-	}
-	c.subscriptions[sub.ID()] = sub
-	return true
-}
-
 func (c *Conn) untrackSubscription(sub *Subscription) {
 	c.subscriptionsMu.Lock()
 	delete(c.subscriptions, sub.ID())
@@ -473,11 +450,11 @@ func (c *Conn) closeWebSocket(status websocket.StatusCode, reason string) error 
 	return nil
 }
 
-// currentConn returns the active WebSocket connection, or nil if there is none.
-func (c *Conn) currentConn() *websocket.Conn {
+// isCurrentConn reports whether conn is still the active WebSocket connection.
+func (c *Conn) isCurrentConn(conn *websocket.Conn) bool {
 	c.connMu.RLock()
 	defer c.connMu.RUnlock()
-	return c.conn
+	return c.conn == conn
 }
 
 // ensureWebSocket returns the active WebSocket connection, lazily dialing a new
@@ -497,15 +474,15 @@ func (c *Conn) ensureWebSocket(ctx context.Context) (*websocket.Conn, error) {
 		return nil, fmt.Errorf("rta: dial: %w", err)
 	}
 	c.conn = conn
-	go c.read(conn, make(chan struct{}))
+	go c.read(conn)
 	return conn, nil
 }
 
 // read continuously reads JSON messages from the WebSocket connection and
 // dispatches them for handling. If the connection is lost unexpectedly, it
 // triggers a reconnect. If the Conn was closed by the user via [Conn.Close],
-// no reconnect is attempted. It closes lost once conn has failed.
-func (c *Conn) read(conn *websocket.Conn, lost chan struct{}) {
+// no reconnect is attempted.
+func (c *Conn) read(conn *websocket.Conn) {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	go c.probe(ctx, conn)
@@ -513,8 +490,7 @@ func (c *Conn) read(conn *websocket.Conn, lost chan struct{}) {
 		var payload []json.RawMessage
 		if err := wsjson.Read(context.Background(), conn, &payload); err != nil {
 			c.drainExpected(conn)
-			close(lost)
-			if c.currentConn() != conn {
+			if !c.isCurrentConn(conn) {
 				return
 			}
 			if c.ctx.Err() != nil {
@@ -602,7 +578,6 @@ func (c *Conn) handleMessage(conn *websocket.Conn, typ uint32, payload []json.Ra
 		if err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
-		resp.conn = conn
 		op := typeToOperation(typ)
 		c.expectedMu.Lock()
 		expected, ok := c.expected[op][resp.sequence]

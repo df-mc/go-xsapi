@@ -38,7 +38,7 @@ func newConn(c *websocket.Conn, d *dialer) *Conn {
 	for i := range cap(conn.expected) {
 		conn.expected[i] = make(map[uint32]expectedCall)
 	}
-	go conn.read(c, make(chan struct{}))
+	go conn.read(c)
 	return conn
 }
 

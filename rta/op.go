@@ -8,7 +8,6 @@ import (
 )
 
 type response struct {
-	conn     *websocket.Conn // socket that answered
 	sequence uint32
 	status   int32
 	payload  []json.RawMessage

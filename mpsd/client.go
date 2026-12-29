@@ -12,11 +12,11 @@ import (
 	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/rta"
 	"github.com/df-mc/go-xsapi/v2/xal/xsts"
-	"github.com/google/uuid"
 )
 
-// New returns a new [Client] using the provided components. If conn implements
-// [rta.Reconnector], the Client renews a connection ID that MPSD has dropped.
+// New returns a new [Client] using the provided components. If MPSD drops the
+// connection ID it got from conn, the Client dials an RTA connection of its own
+// with client and stops using conn.
 func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
@@ -30,11 +30,9 @@ func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *sl
 		sessions:  make(map[string]*Session),
 		renewSlot: make(chan struct{}, 1),
 	}
-	c.reconnector, _ = conn.(rta.Reconnector)
-	c.subscription = rta.NewSubscription(resourceURI, &subscriptionHandler{
-		Client: c,
-		log:    c.log.With("src", "subscription handler"),
-	})
+	c.dialRTA = func(ctx context.Context) (*rta.Conn, error) { return rta.Dial(ctx, c.client, c.log) }
+	c.handler = c.newSubscriptionHandler(nil)
+	c.subscription = rta.NewSubscription(resourceURI, c.handler)
 	return c
 }
 
@@ -42,8 +40,7 @@ func New(client *http.Client, conn rta.Provider, userInfo xsts.UserInfo, log *sl
 type Client struct {
 	client *http.Client
 
-	rta         rta.Provider
-	reconnector rta.Reconnector // nil if the RTA provider cannot reconnect
+	rta rta.Provider
 
 	userInfo xsts.UserInfo
 	log      *slog.Logger
@@ -51,6 +48,13 @@ type Client struct {
 	// subscription is the Real-Time Activity (RTA) subscription used to
 	// receive notifications about changes to the session.
 	subscription *rta.Subscription
+	handler      *subscriptionHandler // registered on subscription
+	ownRTA       *rta.Conn            // rta, if renewConnection dialed it
+	// linkMu guards rta, subscription, handler and ownRTA, which a renewal replaces.
+	linkMu  sync.RWMutex
+	dialRTA func(context.Context) (*rta.Conn, error)
+	closed  atomic.Bool // CloseContext was called, so a renewal must not leave a connection open
+
 	// subscriptionData is a custom payload included in the RTA subscription.
 	// It contains the connection ID used to associate multiplayer sessions
 	// created by the Client with the RTA subscription to receive changes to
@@ -65,9 +69,8 @@ type Client struct {
 	// renewSlot admits one refused activity at a time, so a renewal cannot
 	// replace the connection ID another refused activity is being retried with.
 	renewSlot chan struct{}
-	// refusedID is a renewed connection ID whose activity was refused as well, so
-	// renewing it again would not help. It is guarded by renewSlot.
-	refusedID uuid.UUID
+	// uselessRenewal is when a renewal last failed to lift a refusal. It is guarded by renewSlot.
+	uselessRenewal time.Time
 
 	sessions   map[string]*Session
 	sessionsMu sync.RWMutex
@@ -104,8 +107,15 @@ func (c *Client) Close() error {
 // It unsubscribes from the RTA service if any subscription is present on the Client.
 // It is recommended to use the client-set's [github.com/df-mc/go-xsapi.Client.CloseContext] method.
 func (c *Client) CloseContext(ctx context.Context) error {
-	if c.subscription.Active() {
-		if err := c.rta.Unsubscribe(ctx, c.subscription); err != nil {
+	c.closed.Store(true)
+	c.linkMu.RLock()
+	conn, subscription, own := c.rta, c.subscription, c.ownRTA
+	c.linkMu.RUnlock()
+	if own != nil {
+		return own.Close()
+	}
+	if subscription.Active() {
+		if err := conn.Unsubscribe(ctx, subscription); err != nil {
 			return fmt.Errorf("mpsd: unsubscribe: %w", err)
 		}
 	}
