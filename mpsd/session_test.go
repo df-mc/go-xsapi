@@ -1011,3 +1011,31 @@ func (s *blockingSubscriber) Subscribe(context.Context, *rta.Subscription) error
 	}
 	return errors.New("subscribe failed")
 }
+
+// Client.CloseContext must leave active sessions and detach them locally when remote leave fails.
+func TestClientCloseContextLeavesAndDetachesSessionsOnFailure(t *testing.T) {
+	ref := SessionReference{ServiceConfigID: uuid.New(), TemplateName: "template", Name: "SESSION"}
+	leaveErr := errors.New("offline")
+	var puts atomic.Int32
+	httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		puts.Add(1)
+		return nil, leaveErr
+	})}
+	client := New(httpClient, nil, xsts.UserInfo{XUID: "1"}, nil)
+	session := &Session{client: client, ref: ref, closed: make(chan struct{})}
+	client.sessions[ref.URL().String()] = session
+
+	err := client.CloseContext(context.Background())
+	if !errors.Is(err, leaveErr) {
+		t.Fatalf("CloseContext error = %v, want %v", err, leaveErr)
+	}
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("leave PUTs = %d, want 1", got)
+	}
+	if _, ok := client.sessions[ref.URL().String()]; ok {
+		t.Fatal("failed session remained registered after Client.CloseContext")
+	}
+	if err := session.Context().Err(); err != context.Canceled {
+		t.Fatalf("session context err = %v, want canceled", err)
+	}
+}

@@ -127,6 +127,14 @@ func (s *Session) CloseContext(ctx context.Context) error {
 	return nil
 }
 
+// CloseLocal unregisters the session from RTA updates and closes its local context without
+// sending a remote leave request, for final disposal after a failed remote close.
+func (s *Session) CloseLocal() {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	s.closeLocked()
+}
+
 // Handle registers h as the [Handler] for this session. The registered handler
 // is called when an event is received over the RTA (Real-Time Activity)
 // subscription, such as when a member joins or leaves the session. Passing nil

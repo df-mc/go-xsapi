@@ -466,12 +466,28 @@ func (c *Conn) ensureWebSocket(ctx context.Context) (*websocket.Conn, error) {
 
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return nil, context.Cause(c.ctx)
+	}
 	if c.conn != nil {
 		return c.conn, nil
 	}
-	conn, err := c.dialer.dial(ctx)
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	conn, err := c.dialer.dial(dialCtx)
 	if err != nil {
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx)
+		}
 		return nil, fmt.Errorf("rta: dial: %w", err)
+	}
+	if c.ctx.Err() != nil {
+		_ = conn.CloseNow()
+		return nil, context.Cause(c.ctx)
 	}
 	c.conn = conn
 	go c.read(conn)

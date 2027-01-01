@@ -2,6 +2,7 @@ package nsal
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/df-mc/go-xsapi/v2/internal"
 	"github.com/df-mc/go-xsapi/v2/xal"
+	"github.com/df-mc/go-xsapi/v2/xal/xsts"
 )
 
 func TestResolverPrefersEarlierTitleData(t *testing.T) {
@@ -420,4 +422,55 @@ func titleData(host, relyingParty string) *TitleData {
 		RelyingParty: relyingParty,
 		TokenType:    "JWT",
 	}}}
+}
+
+// A 401 token_expired on lazy title resolution must invalidate the XSTS token and retry once instead of caching a 15s failure.
+func TestResolverLoadTitleInvalidatesAndRetriesExpiredXSTS(t *testing.T) {
+	stale := authorizationToken("stale")
+	fresh := authorizationToken("fresh")
+	src := &retryingTitleTokenSource{
+		tokens:   []*xsts.Token{stale, fresh},
+		proofKey: mustGenerateKey(t),
+	}
+	var calls int
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Www-Authenticate": {`Token error="token_expired"`}},
+				Body:       http.NoBody,
+				Request:    req,
+			}, nil
+		}
+		return titleDataResponse("*.playfabapi.com", "https://playfabapi.com"), nil
+	})}
+	ctx := context.WithValue(context.Background(), xal.HTTPClient, client)
+	resolver := ResolverConfig{TitleIDs: []string{"current"}}.New(src)
+	ep, _, err := resolver.Resolve(ctx, mustParseURL(t, "https://20ca2.playfabapi.com/Client/LoginWithXbox"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if ep.RelyingParty != "https://playfabapi.com" || calls != 2 || src.invalidated != stale {
+		t.Fatalf("rp=%q calls=%d invalidated=%v", ep.RelyingParty, calls, src.invalidated)
+	}
+}
+
+type retryingTitleTokenSource struct {
+	tokens      []*xsts.Token
+	index       int
+	proofKey    *ecdsa.PrivateKey
+	invalidated *xsts.Token
+}
+
+func (s *retryingTitleTokenSource) XSTSToken(context.Context, string) (*xsts.Token, error) {
+	tok := s.tokens[min(s.index, len(s.tokens)-1)]
+	s.index++
+	return tok, nil
+}
+
+func (s *retryingTitleTokenSource) ProofKey() *ecdsa.PrivateKey { return s.proofKey }
+
+func (s *retryingTitleTokenSource) InvalidateXSTSToken(_ string, rejected *xsts.Token) {
+	s.invalidated = rejected
 }

@@ -358,17 +358,15 @@ func (c *Client) CloseContext(ctx context.Context) error {
 		return c.closeErr
 	}
 
-	if err := errors.Join(
+	subErr := errors.Join(
 		c.mpsd.CloseContext(ctx),
 		c.social.CloseContext(ctx),
 		c.presence.CloseContext(ctx),
-	); err != nil {
-		return err
-	}
+	)
 
-	// Once rta is closed, the client is no longer usable and Close cannot be retried.
+	// Always mark closed and tear down RTA so failed remote cleanup never leaks reconnect loops.
 	c.closed.Store(true)
-	c.closeErr = c.closeRTA(ctx)
+	c.closeErr = errors.Join(subErr, c.closeRTA(ctx))
 	return c.closeErr
 }
 

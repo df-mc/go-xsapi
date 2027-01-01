@@ -168,7 +168,7 @@ func TestClientConfigNewRejectsInvalidRTAMode(t *testing.T) {
 	}
 }
 
-func TestClientCloseContextRetriesAfterSubclientFailure(t *testing.T) {
+func TestClientCloseContextClosesRTADespiteSubclientFailure(t *testing.T) {
 	userInfo := xsts.UserInfo{XUID: "2533274799999999"}
 	presenceErr := errors.New("presence remove failed")
 	var removes atomic.Int32
@@ -198,15 +198,16 @@ func TestClientCloseContextRetriesAfterSubclientFailure(t *testing.T) {
 	if err := client.CloseContext(context.Background()); !errors.Is(err, presenceErr) {
 		t.Fatalf("first close error = %v, want %v", err, presenceErr)
 	}
-	if client.closed.Load() {
-		t.Fatal("client was marked closed after failed cleanup")
+	if !client.closed.Load() {
+		t.Fatal("client was not marked closed after failed subclient cleanup")
 	}
 
+	// Subsequent closes return the cached close error without redoing cleanup.
 	if err := client.CloseContext(context.Background()); !errors.Is(err, presenceErr) {
 		t.Fatalf("second close error = %v, want %v", err, presenceErr)
 	}
-	if got := removes.Load(); got != 2 {
-		t.Fatalf("presence close attempts = %d, want 2", got)
+	if got := removes.Load(); got != 1 {
+		t.Fatalf("presence close attempts = %d, want 1", got)
 	}
 }
 

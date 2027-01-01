@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/df-mc/go-xsapi/v2/xal/internal/timestamp"
 	"github.com/df-mc/go-xsapi/v2/xal/xasu"
 	"github.com/df-mc/go-xsapi/v2/xal/xsts"
 )
@@ -384,10 +386,114 @@ func mustGenerateKey(t *testing.T) *ecdsa.PrivateKey {
 
 type trackingBody struct {
 	io.ReadCloser
-	closed bool
+	closed     bool
+	closeCount int
 }
 
 func (b *trackingBody) Close() error {
 	b.closed = true
+	b.closeCount++
 	return b.ReadCloser.Close()
+}
+
+// Transport must not close req.Body twice when Signature is excluded and req.Body passes through to Base.
+func TestTransportRoundTripWithoutSignatureClosesBodyOnce(t *testing.T) {
+	key := mustGenerateKey(t)
+	src := &transportTokenSource{token: authorizationToken("token"), proofKey: key}
+	body := &trackingBody{ReadCloser: io.NopCloser(strings.NewReader("payload"))}
+	transport := &Transport{
+		Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_ = req.Body.Close()
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+		Resolver: testResolver(src),
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://multiplayer.minecraft.net/authentication", body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := transport.RoundTrip(WithoutAuthHeaders(req, "Signature"))
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if body.closeCount != 1 {
+		t.Fatalf("body close count = %d, want 1", body.closeCount)
+	}
+}
+
+// sliceBody is an io.ReadCloser whose dynamic type is not comparable.
+type sliceBody []io.ReadCloser
+
+func (b sliceBody) Read(p []byte) (int, error) { return b[0].Read(p) }
+func (b sliceBody) Close() error               { return b[0].Close() }
+
+// Transport must not compare body interfaces, which panics for uncomparable dynamic types.
+func TestTransportRoundTripUncomparableBody(t *testing.T) {
+	for name, exclude := range map[string]bool{"signed": false, "signature excluded": true} {
+		t.Run(name, func(t *testing.T) {
+			src := &transportTokenSource{token: authorizationToken("token"), proofKey: mustGenerateKey(t)}
+			tracked := &trackingBody{ReadCloser: io.NopCloser(strings.NewReader("payload"))}
+			transport := &Transport{
+				Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					data, err := io.ReadAll(req.Body)
+					if err != nil || string(data) != "payload" {
+						t.Errorf("body = %q, err = %v, want payload", data, err)
+					}
+					_ = req.Body.Close()
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				}),
+				Resolver: testResolver(src),
+			}
+			req, err := http.NewRequest(http.MethodPost, "https://multiplayer.minecraft.net/authentication", sliceBody{tracked})
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			if exclude {
+				req = WithoutAuthHeaders(req, "Signature")
+			}
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("RoundTrip: %v", err)
+			}
+			_ = resp.Body.Close()
+			if tracked.closeCount != 1 {
+				t.Fatalf("body close count = %d, want 1", tracked.closeCount)
+			}
+		})
+	}
+}
+
+// A stale Date from a title service must not shift the clock used to expire Xbox tokens.
+func TestTransportRoundTripIgnoresServiceDate(t *testing.T) {
+	syncClock := func() {
+		timestamp.Update(http.Header{"Date": {time.Now().UTC().Format(http.TimeFormat)}})
+	}
+	syncClock()
+	t.Cleanup(syncClock)
+
+	expired := authorizationToken("expired")
+	expired.NotAfter = time.Now().Add(-time.Hour)
+	transport := &Transport{
+		Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Date": {time.Now().UTC().Add(-3 * time.Hour).Format(http.TimeFormat)}},
+				Body:       http.NoBody,
+			}, nil
+		}),
+		Resolver: testResolver(&transportTokenSource{token: authorizationToken("token"), proofKey: mustGenerateKey(t)}),
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://multiplayer.minecraft.net/authentication", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if expired.Valid() {
+		t.Fatal("expired token became valid after a stale title service Date")
+	}
 }

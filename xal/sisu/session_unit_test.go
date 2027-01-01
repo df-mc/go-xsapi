@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -307,4 +308,240 @@ func (s staticDeviceTokenSource) DeviceToken(context.Context) (*xasd.Token, erro
 
 func (s staticDeviceTokenSource) ProofKey() *ecdsa.PrivateKey {
 	return s.proofKey
+}
+
+// Reusing one Snapshot across two Sessions must not alias their mutable XSTSTokens maps.
+func TestSnapshotRestorationClonesXSTSTokensMap(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	dev := staticDeviceTokenSource{
+		token:    &xasd.Token{Token: "dev", NotAfter: time.Now().Add(time.Hour)},
+		proofKey: key,
+	}
+	snap := &Snapshot{
+		XSTSTokens: map[string]*xsts.Token{defaultRelyingParty: validXSTSToken("initial")},
+	}
+	s1 := (Config{}).New(staticMSATokenSource{}, &SessionConfig{DeviceTokenSource: dev, Snapshot: snap})
+	s2 := (Config{}).New(staticMSATokenSource{}, &SessionConfig{DeviceTokenSource: dev, Snapshot: snap})
+	s1.xsts["https://other.example/"] = validXSTSToken("other")
+	if _, leaked := s2.xsts["https://other.example/"]; leaked {
+		t.Fatal("mutating s1.xsts mutated s2.xsts via shared Snapshot map")
+	}
+}
+
+// accountCreationRequired must reject JSON null without panicking, honor RedirectURI, and allow custom redirect/state.
+func TestAccountCreationRequiredNilAndRedirect(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	dev := &xasd.Token{
+		Token:         "dev",
+		NotAfter:      time.Now().Add(time.Hour),
+		DisplayClaims: xasd.DisplayClaims{DeviceInfo: xasd.DeviceInfo{DeviceID: "abcd"}},
+	}
+
+	nullResp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"X-Sessionid": {"sess-1"}},
+		Body:       io.NopCloser(strings.NewReader("null")),
+	}
+	if _, err := accountCreationRequired(nullResp, dev, key, "ms-xal-1://auth"); err == nil {
+		t.Fatal("expected error for JSON null body")
+	}
+
+	okResp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"X-Sessionid": {"sess-1"}},
+		Body:       io.NopCloser(strings.NewReader(`{"WebPage":"https://sisu.xboxlive.com/client/v68/create"}`)),
+	}
+	acct, err := accountCreationRequired(okResp, dev, key, "")
+	if err != nil {
+		t.Fatalf("accountCreationRequired: %v", err)
+	}
+	if got := acct.SignupURL.Query().Get("redirect"); got != defaultSISURedirectURI {
+		t.Fatalf("redirect = %q, want %q", got, defaultSISURedirectURI)
+	}
+	var wp *WebPageError
+	if !errors.As(acct, &wp) || wp.Code != ErrorCodeAccountCreationRequired || wp.URL != acct.SignupURL {
+		t.Fatalf("AccountCreationRequiredError did not unwrap to WebPageError: %+v", wp)
+	}
+	custom := acct.SignupURLFor("ms-xal-2://auth", "st-42")
+	if custom.Query().Get("redirect") != "ms-xal-2://auth" || custom.Query().Get("state") != "st-42" {
+		t.Fatalf("SignupURLFor query = %q", custom.RawQuery)
+	}
+	if acct.SignupURL.Query().Get("state") != "" {
+		t.Fatal("SignupURLFor mutated original SignupURL")
+	}
+}
+
+// WebPageError.Error must never leak the signed URL.
+func TestWebPageErrorDoesNotExposeURL(t *testing.T) {
+	u, _ := url.Parse("https://sisu.xboxlive.com/remediate?sig=topsecret")
+	got := (&WebPageError{Code: ErrorCodeTermsOfUseNotAccepted, URL: u}).Error()
+	if strings.Contains(got, "topsecret") {
+		t.Fatalf("WebPageError.Error() leaked URL: %q", got)
+	}
+}
+
+// A context client, which xsapi.Client always injects, must only replace the session's default client.
+func TestSessionConfiguredHTTPClientOverridesContextClient(t *testing.T) {
+	validUntil := time.Now().Add(time.Hour)
+	recordingClient := func(hosts *[]string) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			*hosts = append(*hosts, req.URL.Host)
+			body := `{"NotAfter":"` + validUntil.Format(time.RFC3339) + `","Token":"token","DisplayClaims":`
+			switch req.URL.Host {
+			case "device.auth.xboxlive.com":
+				body += `{"xdi":{"did":"device"}}}`
+			case "xsts.auth.xboxlive.com":
+				body += `{"xui":[{"uhs":"user"}]}}`
+			default:
+				return nil, errors.New("unexpected request URL: " + req.URL.String())
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		})}
+	}
+	authHosts := []string{"device.auth.xboxlive.com", "xsts.auth.xboxlive.com"}
+
+	for name, tc := range map[string]struct {
+		configured                  bool
+		wantConfigured, wantContext []string
+	}{
+		"configured client wins":      {configured: true, wantConfigured: authHosts},
+		"context client over default": {wantContext: authHosts},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var configuredHosts, contextHosts []string
+			sc := &SessionConfig{}
+			if tc.configured {
+				sc.HTTPClient = recordingClient(&configuredHosts)
+			}
+			session := (Config{Config: xal.Config{Device: xal.Device{Type: xal.DeviceTypeAndroid}}}).New(staticMSATokenSource{}, sc)
+			session.title = &xast.Token{Token: "title-token", NotAfter: validUntil}
+			session.user = &xasu.Token{Token: "user-token", NotAfter: validUntil}
+
+			ctx := context.WithValue(context.Background(), xal.HTTPClient, recordingClient(&contextHosts))
+			if _, err := session.XSTSToken(ctx, "https://example.com/"); err != nil {
+				t.Errorf("XSTSToken: %v", err)
+			}
+			if !slices.Equal(configuredHosts, tc.wantConfigured) {
+				t.Errorf("configured client hosts = %v, want %v", configuredHosts, tc.wantConfigured)
+			}
+			if !slices.Equal(contextHosts, tc.wantContext) {
+				t.Errorf("context client hosts = %v, want %v", contextHosts, tc.wantContext)
+			}
+		})
+	}
+}
+
+// Session.authorize must honor a context xal.HTTPClient when SessionConfig.HTTPClient is unset,
+// and Session.Snapshot must preserve TitleToken and UserToken populated by authorize().
+func TestSessionAuthorizeUsesContextHTTPClientAndSnapshotPreservesTokens(t *testing.T) {
+	validUntil := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	var authorizeCalls, xstsCalls int
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Host {
+		case "device.auth.xboxlive.com":
+			body = `{"NotAfter":"` + validUntil + `","Token":"dev-tok","DisplayClaims":{"xdi":{"did":"D1"}}}`
+		case "title.mgt.xboxlive.com":
+			body = `{"EndPoints":[{"Protocol":"https","Host":"*.xboxlive.com","HostType":"wildcard","RelyingParty":"http://xboxlive.com"}]}`
+		case "sisu.xboxlive.com":
+			authorizeCalls++
+			body = `{"DeviceToken":"dev-tok","TitleToken":{"NotAfter":"` + validUntil + `","Token":"title-tok","DisplayClaims":{"xti":{"tid":"1"}}},"UserToken":{"NotAfter":"` + validUntil + `","Token":"user-tok","DisplayClaims":{"xui":[{"uhs":"u1"}]}},"AuthorizationToken":{"NotAfter":"` + validUntil + `","Token":"xsts-default","DisplayClaims":{"xui":[{"uhs":"u1","gtg":"P","xid":"1"}]}}}`
+		case "xsts.auth.xboxlive.com":
+			xstsCalls++
+			body = `{"NotAfter":"` + validUntil + `","Token":"xsts-other","DisplayClaims":{"xui":[{"uhs":"u1"}]}}`
+		default:
+			return nil, errors.New("unexpected URL: " + req.URL.String())
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})}
+
+	ctx := context.WithValue(context.Background(), xal.HTTPClient, client)
+	conf := Config{Config: xal.Config{Device: xal.Device{Type: xal.DeviceTypeAndroid}}}
+	s1 := conf.New(staticMSATokenSource{}, &SessionConfig{})
+	if _, err := s1.XSTSToken(ctx, defaultRelyingParty); err != nil {
+		t.Fatalf("s1.XSTSToken(default): %v", err)
+	}
+	if authorizeCalls != 1 {
+		t.Fatalf("authorizeCalls = %d, want 1", authorizeCalls)
+	}
+
+	snap := s1.Snapshot()
+	if snap.TitleToken == nil || snap.UserToken == nil {
+		t.Fatalf("Snapshot dropped TitleToken/UserToken from authorize response: %+v", snap)
+	}
+
+	// A restored session requesting another relying party must use XSTS directly without a second /authorize.
+	s2 := conf.New(staticMSATokenSource{}, &SessionConfig{DeviceTokenSource: s1, Snapshot: snap})
+	if _, err := s2.XSTSToken(ctx, "https://pocket.realms.minecraft.net/"); err != nil {
+		t.Fatalf("s2.XSTSToken(other): %v", err)
+	}
+	if authorizeCalls != 1 || xstsCalls != 1 {
+		t.Fatalf("authorizeCalls=%d xstsCalls=%d, want 1 and 1", authorizeCalls, xstsCalls)
+	}
+}
+
+// A default XSTS refresh must replace a restored session's expired title and user tokens in the next Snapshot.
+func TestSnapshotReplacesExpiredTokensAfterDefaultXSTSRefresh(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	validUntil := time.Now().Add(time.Hour)
+	expired := time.Now().Add(-time.Hour)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Host {
+		case "title.mgt.xboxlive.com":
+			body = `{"EndPoints":[{"Protocol":"https","Host":"*.xboxlive.com","HostType":"wildcard","RelyingParty":"http://xboxlive.com"}]}`
+		case "sisu.xboxlive.com":
+			until := validUntil.UTC().Format(time.RFC3339Nano)
+			body = `{"TitleToken":{"NotAfter":"` + until + `","Token":"title-new"},"UserToken":{"NotAfter":"` + until + `","Token":"user-new"},"AuthorizationToken":{"NotAfter":"` + until + `","Token":"xsts-new","DisplayClaims":{"xui":[{"uhs":"u1"}]}}}`
+		default:
+			return nil, errors.New("unexpected URL: " + req.URL.String())
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}
+
+	for _, tt := range []struct {
+		name                string
+		titleUntil          time.Time
+		wantTitle, wantUser string
+	}{
+		{name: "both expired", titleUntil: expired, wantTitle: "title-new", wantUser: "user-new"},
+		{name: "valid title kept", titleUntil: validUntil, wantTitle: "title-old", wantUser: "user-new"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := (Config{}).New(staticMSATokenSource{}, &SessionConfig{
+				DeviceTokenSource: staticDeviceTokenSource{token: &xasd.Token{Token: "dev", NotAfter: validUntil}, proofKey: key},
+				HTTPClient:        client,
+				Snapshot: &Snapshot{
+					TitleToken: &xast.Token{Token: "title-old", NotAfter: tt.titleUntil},
+					UserToken:  &xasu.Token{Token: "user-old", NotAfter: expired},
+				},
+			})
+			if _, err := s.XSTSToken(t.Context(), defaultRelyingParty); err != nil {
+				t.Fatalf("XSTSToken: %v", err)
+			}
+			snap := s.Snapshot()
+			if snap.TitleToken.Token != tt.wantTitle || snap.UserToken.Token != tt.wantUser {
+				t.Fatalf("Snapshot title=%q user=%q, want %q and %q", snap.TitleToken.Token, snap.UserToken.Token, tt.wantTitle, tt.wantUser)
+			}
+		})
+	}
 }

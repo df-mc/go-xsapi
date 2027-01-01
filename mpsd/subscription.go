@@ -227,19 +227,6 @@ func (h *subscriptionHandler) HandleError(err error) {
 	}
 }
 
-// sessionSnapshot returns the currently tracked sessions without keeping
-// sessionsMu held while callers perform network or close operations.
-func (h *subscriptionHandler) sessionSnapshot() []*Session {
-	h.sessionsMu.RLock()
-	defer h.sessionsMu.RUnlock()
-
-	sessions := make([]*Session, 0, len(h.sessions))
-	for _, session := range h.sessions {
-		sessions = append(sessions, session)
-	}
-	return sessions
-}
-
 // parseReference parses a SessionReference from a resource identifier included
 // in a shoulder tap received over an RTA subscription.
 //

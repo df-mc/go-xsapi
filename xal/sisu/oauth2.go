@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -157,7 +158,7 @@ func (tf *tokenRefresher) Token() (*oauth2.Token, error) {
 	if tk == nil || !tk.Valid() {
 		return nil, errors.New("xal/sisu: invalid oauth2 token")
 	}
-	if tk.Expiry.IsZero() {
+	if tk.Expiry.IsZero() && tk.ExpiresIn > 0 {
 		// OAuth2 tokens obtained via the "refresh_token" grant only include
 		// the "expires_in" field and do not provide explicit expiration time.
 		// Therefore, we need to estimate and set the "expiry" field ourselves.
@@ -168,7 +169,10 @@ func (tf *tokenRefresher) Token() (*oauth2.Token, error) {
 		tk.Expiry = time.Now().Add(time.Second * time.Duration(tk.ExpiresIn))
 	}
 
-	if tf.refreshToken != tk.RefreshToken {
+	// Preserve the prior refresh token if the server omits a replacement (RFC 6749 §6).
+	if tk.RefreshToken == "" {
+		tk.RefreshToken = tf.refreshToken
+	} else {
 		tf.refreshToken = tk.RefreshToken
 	}
 	return tk, nil
@@ -226,7 +230,7 @@ func (conf Config) AuthCodeURL(ctx context.Context, device xasd.TokenSource, sta
 	}
 	for k, v := range q {
 		switch k {
-		case "redirect_uri", "scope":
+		case "client_id", "redirect_uri", "response_type", "scope":
 			continue
 		}
 		if len(v) != 1 {
@@ -234,7 +238,14 @@ func (conf Config) AuthCodeURL(ctx context.Context, device xasd.TokenSource, sta
 		}
 		reqBody.Query[k] = v[0]
 	}
-	setDefaultParam(reqBody.Query, "display", "android_phone")
+	display := "touch"
+	switch conf.Device.Type {
+	case xal.DeviceTypeAndroid:
+		display = "android_phone"
+	case xal.DeviceTypeIOS:
+		display = "ios_phone"
+	}
+	setDefaultParam(reqBody.Query, "display", display)
 	setDefaultParam(reqBody.Query, "prompt", "select_account")
 
 	buf := &bytes.Buffer{}
@@ -288,10 +299,16 @@ func (conf Config) AuthCodeURL(ctx context.Context, device xasd.TokenSource, sta
 // If using PKCE to protect against CSRF attacks, opts should include a
 // VerifierOption.
 func (conf Config) Exchange(ctx context.Context, code string, opts ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
-	return conf.oauth2().Exchange(oauth2Context(ctx), code, append(opts,
+	defaults := make([]oauth2.AuthCodeOption, 0, 3+len(opts))
+	defaults = append(defaults,
 		oauth2.SetAuthURLParam("scope", scope),
 		oauth2.SetAuthURLParam("client_id", conf.ClientID),
-	)...)
+	)
+	if conf.RedirectURI != "" {
+		defaults = append(defaults, oauth2.SetAuthURLParam("redirect_uri", conf.RedirectURI))
+	}
+	defaults = append(defaults, slices.Clip(opts)...)
+	return conf.oauth2().Exchange(oauth2Context(ctx), code, defaults...)
 }
 
 // scope is the default scope used for requesting [oauth2.Token]
