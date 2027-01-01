@@ -35,10 +35,11 @@ func (conf Config) New(src oauth2.TokenSource, sc *SessionConfig) *Session {
 	}
 
 	s := &Session{
-		config: conf,
-		msa:    src,
-		device: sc.DeviceTokenSource,
-		client: sc.HTTPClient,
+		config:           conf,
+		msa:              src,
+		device:           sc.DeviceTokenSource,
+		client:           sc.HTTPClient,
+		clientConfigured: sc.HTTPClient != nil,
 	}
 	if c := sc.Snapshot; c != nil {
 		if sc.DeviceTokenSource == nil {
@@ -46,7 +47,7 @@ func (conf Config) New(src oauth2.TokenSource, sc *SessionConfig) *Session {
 		}
 		s.title = c.TitleToken
 		s.user = c.UserToken
-		s.xsts = c.XSTSTokens // will be filled if nil
+		s.xsts = maps.Clone(c.XSTSTokens) // will be filled if nil
 	}
 	if s.device == nil {
 		s.device = xasd.ReuseTokenSource(conf.Config, nil, nil)
@@ -79,6 +80,7 @@ type SessionConfig struct {
 	DeviceTokenSource xasd.TokenSource
 
 	// HTTPClient is the HTTP client used to make requests.
+	// It takes priority over a client stored in the context under [xal.HTTPClient].
 	// If not present, a default client with a request timeout will be used instead.
 	HTTPClient *http.Client
 }
@@ -163,6 +165,20 @@ type Session struct {
 
 	// client is the HTTP client used to make authentication requests.
 	client *http.Client
+	// clientConfigured reports whether client came from SessionConfig.HTTPClient.
+	clientConfigured bool
+}
+
+// clientContext attaches the session client for token and NSAL requests. A context
+// client only wins over the default: xsapi.Client always injects its own.
+func (s *Session) clientContext(ctx context.Context) context.Context {
+	if s.client == nil {
+		return ctx
+	}
+	if existing, _ := ctx.Value(xal.HTTPClient).(*http.Client); existing != nil && !s.clientConfigured {
+		return ctx
+	}
+	return context.WithValue(ctx, xal.HTTPClient, s.client)
 }
 
 // DeviceToken returns an XASD (Xbox Authentication Services for Device) token.
@@ -170,7 +186,7 @@ type Session struct {
 // device token. Since device tokens are long-lived rate-limited, reusing a
 // Snapshot together with the same DeviceTokenSource is recommended.
 func (s *Session) DeviceToken(ctx context.Context) (*xasd.Token, error) {
-	return s.device.DeviceToken(ctx)
+	return s.device.DeviceToken(s.clientContext(ctx))
 }
 
 // TitleToken returns an XAST (Xbox Authentication Services for Title) token
@@ -224,16 +240,29 @@ func (s *Session) UserToken(ctx context.Context) (*xasu.Token, error) {
 // The returned Snapshot may be persisted and later supplied via
 // SessionConfig to resume the session.
 func (s *Session) Snapshot() *Snapshot {
-	// Lock/unlock mutexes in correct order to avoid ABBA deadlocks.
+	// Lock/unlock mutexes in correct order (xstsMu -> tokenMu -> respMu) to avoid ABBA deadlocks.
 	s.xstsMu.Lock()
 	defer s.xstsMu.Unlock()
 
 	s.tokenMu.Lock()
 	defer s.tokenMu.Unlock()
 
+	s.respMu.Lock()
+	title, user := s.title, s.user
+	if s.resp != nil {
+		// A default XSTS refresh renews resp without touching the cached title and user tokens.
+		if !title.Valid() {
+			title = s.resp.TitleToken
+		}
+		if !user.Valid() {
+			user = s.resp.UserToken
+		}
+	}
+	s.respMu.Unlock()
+
 	return &Snapshot{
-		TitleToken: s.title,
-		UserToken:  s.user,
+		TitleToken: title,
+		UserToken:  user,
 		XSTSTokens: maps.Clone(s.xsts),
 	}
 }
@@ -344,7 +373,7 @@ func (s *Session) requestXSTS(ctx context.Context, relyingParty string) (*xsts.T
 		return nil, fmt.Errorf("xal/sisu: request user token for XSTS token request: %w", err)
 	}
 
-	return xsts.Authorize(ctx, s.config.Config, s.ProofKey(), relyingParty, []xsts.UnderlyingToken{
+	return xsts.Authorize(s.clientContext(ctx), s.config.Config, s.ProofKey(), relyingParty, []xsts.UnderlyingToken{
 		device,
 		title,
 		user,
@@ -387,7 +416,7 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 		return nil, errors.New("xal/sisu: proof key is absent")
 	}
 
-	td, err := nsal.Default(ctx)
+	td, err := nsal.Default(s.clientContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("xal/sisu: resolve NSAL default title endpoints: %w", err)
 	}
@@ -421,7 +450,7 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 		return nil, fmt.Errorf("xal/sisu: sign request: %w", err)
 	}
 
-	resp, err := s.client.Do(req)
+	resp, err := xal.ContextClient(s.clientContext(ctx)).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -453,11 +482,16 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 				code := ErrorCode(n)
 				//noinspection GoDirectComparisonOfErrors
 				if code == ErrorCodeAccountCreationRequired {
-					acct, err := accountCreationRequired(resp, device, proofKey)
+					acct, err := accountCreationRequired(resp, device, proofKey, "")
 					if err != nil {
 						errs = append(errs, fmt.Errorf("generate account creation URL: %w", err))
 					} else {
-						return nil, acct
+						errs = append(errs, acct, code)
+						return nil, errors.Join(errs...)
+					}
+				} else if resp.Header.Get("X-SessionId") != "" {
+					if u, err := signedWebPageURL(resp, device, proofKey, ""); err == nil {
+						errs = append(errs, &WebPageError{Code: code, URL: u})
 					}
 				}
 				errs = append(errs, code)
@@ -477,22 +511,38 @@ func wwwAuthenticate(header http.Header) error {
 	return fmt.Errorf("WWW-Authenticate: %s", value)
 }
 
+const defaultSISURedirectURI = "https://sisu.xboxlive.com/sisu_desktop.srf"
+
 // accountCreationRequired generates a URL that the user can visit to create a new Xbox Live
 // account and link it their Microsoft Account. The device token and proof key is used to sign
 // the WebPage field contained in the response so that the user is automatically authenticated
 // regardless of which browser session opens the link.
-func accountCreationRequired(resp *http.Response, device *xasd.Token, proofKey *ecdsa.PrivateKey) (*AccountCreationRequiredError, error) {
+func accountCreationRequired(resp *http.Response, device *xasd.Token, proofKey *ecdsa.PrivateKey, redirectURI string) (*AccountCreationRequiredError, error) {
+	u, err := signedWebPageURL(resp, device, proofKey, redirectURI)
+	if err != nil {
+		return nil, err
+	}
+	return &AccountCreationRequiredError{
+		SignupURL: u,
+	}, nil
+}
+
+// signedWebPageURL builds a device-signed SISU web page URL from an authorization error response.
+func signedWebPageURL(resp *http.Response, device *xasd.Token, proofKey *ecdsa.PrivateKey, redirectURI string) (*url.URL, error) {
 	sessionID := resp.Header.Get("X-SessionId")
 	if sessionID == "" {
 		return nil, errors.New("xal/sisu: X-SessionId header is absent from authorization response")
+	}
+	if device == nil || device.DisplayClaims.DeviceInfo.DeviceID == "" {
+		return nil, errors.New("xal/sisu: device ID is absent from device token")
 	}
 
 	var r *authorizationResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		return nil, fmt.Errorf("decode response body: %w", err)
 	}
-	if r.WebPage == "" {
-		return nil, fmt.Errorf("xal/sisu: account creation page URL is absent from authorization response")
+	if r == nil || r.WebPage == "" {
+		return nil, errors.New("xal/sisu: web page URL is absent from authorization response")
 	}
 
 	reqURL := endpoint.JoinPath("proxy")
@@ -510,29 +560,18 @@ func accountCreationRequired(resp *http.Response, device *xasd.Token, proofKey *
 
 	u, err := url.Parse(r.WebPage)
 	if err != nil {
-		return nil, fmt.Errorf("xal/sisu: parse account creation page URL: %w", err)
+		return nil, fmt.Errorf("xal/sisu: parse web page URL: %w", err)
+	}
+	if redirectURI == "" {
+		redirectURI = defaultSISURedirectURI
 	}
 	q := u.Query()
-	// GRTS only: q.Set("consent", "prompt")
 	q.Set("sig", base64.StdEncoding.EncodeToString(signature))
 	q.Set("did", "0x"+device.DisplayClaims.DeviceInfo.DeviceID)
-	// GRTS only: q.Set("mgt", "true")
-	// Allowed values: "https://login.live.com/oauth20_desktop.srf" for GRTS, "ms-xal-*://" for Android/iOS devices.
-	// "https://login.live.com/oauth20_desktop.srf" is a placeholder URL which simply displays an error message saying "You shouldn't be here, call Microsoft Support Center".
-	// When "redirect" query parameter is absent, the web page will fall back to "https://sisu.xboxlive.com/sisu_desktop.srf".
-	q.Set("redirect", "https://sisu.xboxlive.com/sisu_desktop.srf")
+	q.Set("redirect", redirectURI)
 	q.Set("sid", sessionID)
-	// If Auth Code Flow: q.Set("state", "...")
 	u.RawQuery = q.Encode()
-
-	// The JavaScript embedded in the account creation page reads either 'sig' or 'spt'
-	// query parameter to set the 'Signature' or 'Authorization' header on proxy requests.
-	// Native apps prefer 'sig' because including an XSTS token directly in a URL query
-	// is considered insecure.
-
-	return &AccountCreationRequiredError{
-		SignupURL: u,
-	}, nil
+	return u, nil
 }
 
 // ErrorCode represents a numeric error code returned by SISU and other Xbox Live services.
@@ -659,6 +698,57 @@ type AccountCreationRequiredError struct {
 // Error implements the error interface.
 func (e *AccountCreationRequiredError) Error() string {
 	return "xal/sisu: Xbox Live account not linked to Microsoft Account; inspect AccountCreationRequiredError.SignupURL to continue account creation"
+}
+
+// Unwrap exposes AccountCreationRequiredError as a WebPageError so callers handling
+// interactive SISU remediation pages can inspect all signed web pages through one type.
+func (e *AccountCreationRequiredError) Unwrap() error {
+	if e == nil || e.SignupURL == nil {
+		return nil
+	}
+	return &WebPageError{Code: ErrorCodeAccountCreationRequired, URL: e.SignupURL}
+}
+
+// SignupURLFor returns a copy of SignupURL with custom redirect and optional state query parameters.
+// The embedded signature only covers the SISU proxy session ID, so changing redirect or state keeps it valid.
+func (e *AccountCreationRequiredError) SignupURLFor(redirectURI, state string) *url.URL {
+	if e == nil || e.SignupURL == nil {
+		return nil
+	}
+	return cloneSignedURL(e.SignupURL, redirectURI, state)
+}
+
+// WebPageError is returned when SISU responds with a signed remediation web page for an error code
+// other than account creation (such as terms acceptance, age verification, or gamertag change).
+type WebPageError struct {
+	Code ErrorCode
+	URL  *url.URL
+}
+
+// Error implements the error interface without exposing the signed URL.
+func (e *WebPageError) Error() string {
+	return fmt.Sprintf("xal/sisu: interactive remediation required (error code 0x%X)", uint32(e.Code))
+}
+
+// URLFor returns a copy of URL with custom redirect and optional state query parameters.
+func (e *WebPageError) URLFor(redirectURI, state string) *url.URL {
+	if e == nil || e.URL == nil {
+		return nil
+	}
+	return cloneSignedURL(e.URL, redirectURI, state)
+}
+
+func cloneSignedURL(base *url.URL, redirectURI, state string) *url.URL {
+	cloned := *base
+	q := cloned.Query()
+	if redirectURI != "" {
+		q.Set("redirect", redirectURI)
+	}
+	if state != "" {
+		q.Set("state", state)
+	}
+	cloned.RawQuery = q.Encode()
+	return &cloned
 }
 
 // defaultRelyingParty is the default relying party desired on the Authorization Token present in

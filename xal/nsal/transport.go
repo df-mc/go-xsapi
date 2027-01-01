@@ -71,9 +71,11 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req2 := req.Clone(ctx)
 	token.SetAuthHeader(req2)
 
+	bodyPassedThrough := true // Base closes the original body unless signing replaced it.
 	if req2.Header.Get("Signature") == "" && !exclusion.signature() {
 		var data []byte
 		if req.Body != nil {
+			bodyPassedThrough = false
 			signingBuffer := &bytes.Buffer{}
 			if _, err := signingBuffer.ReadFrom(req.Body); err != nil {
 				signingBuffer.Reset()
@@ -86,10 +88,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
+	reqBodyClosed = bodyPassedThrough
 	resp, err := t.baseTransport().RoundTrip(req2)
 	if err != nil {
 		return nil, err
 	}
+	// Title services may not share Xbox's clock, so their Date must not reach timestamp.Update.
 	if invalidator, ok := t.Resolver.src.(TokenInvalidator); ok && tokenExpired(resp) {
 		invalidator.InvalidateXSTSToken(endpoint.RelyingParty, token)
 	}

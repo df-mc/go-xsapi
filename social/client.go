@@ -70,12 +70,12 @@ func (c *Client) Close() error {
 func (c *Client) CloseContext(ctx context.Context) error {
 	c.subscriptionMu.Lock()
 	defer c.subscriptionMu.Unlock()
+	defer func() { c.subscriptionHandlers = nil }()
 
 	if c.subscription.Active() {
 		if err := c.rta.Unsubscribe(ctx, c.subscription); err != nil {
 			return fmt.Errorf("xsapi/social: unsubscribe RTA: %w", err)
 		}
 	}
-	c.subscriptionHandlers = nil
 	return nil
 }

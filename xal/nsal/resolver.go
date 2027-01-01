@@ -221,38 +221,45 @@ func (r *Resolver) title(ctx context.Context, titleID string) (*TitleData, error
 	}
 }
 
+var errTokenExpired = errors.New("xal/nsal: XSTS token expired")
+
 // loadTitle requests title data for titleID. "default" uses the public default
 // NSAL endpoint; every other title ID requires an Xbox Live authorization token
 // for the NSAL title-data request.
 func (r *Resolver) loadTitle(ctx context.Context, titleID string) (*TitleData, error) {
-	switch titleID {
-	case "default":
+	if titleID == "default" {
 		title, err := Default(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("request default title data: %w", err)
 		}
 		return title, nil
-	case "current":
+	}
+	for attempt := range 2 {
 		token, err := r.src.XSTSToken(ctx, internal.XBLRelyingParty)
 		if err != nil {
 			return nil, fmt.Errorf("request authorization token: %w", err)
 		}
-		title, err := Current(ctx, token, r.src.ProofKey())
-		if err != nil {
+		var title *TitleData
+		if titleID == "current" {
+			title, err = Current(ctx, token, r.src.ProofKey())
+		} else {
+			title, err = Title(ctx, token, r.src.ProofKey(), titleID)
+		}
+		if err == nil {
+			return title, nil
+		}
+		if attempt == 0 && errors.Is(err, errTokenExpired) {
+			if invalidator, ok := r.src.(TokenInvalidator); ok {
+				invalidator.InvalidateXSTSToken(internal.XBLRelyingParty, token)
+				continue
+			}
+		}
+		if titleID == "current" {
 			return nil, fmt.Errorf("request current title data: %w", err)
 		}
-		return title, nil
-	default:
-		token, err := r.src.XSTSToken(ctx, internal.XBLRelyingParty)
-		if err != nil {
-			return nil, fmt.Errorf("request authorization token: %w", err)
-		}
-		title, err := Title(ctx, token, r.src.ProofKey(), titleID)
-		if err != nil {
-			return nil, fmt.Errorf("request title data for %q: %w", titleID, err)
-		}
-		return title, nil
+		return nil, fmt.Errorf("request title data for %q: %w", titleID, err)
 	}
+	return nil, errors.New("xal/nsal: title load exhausted retries")
 }
 
 // titleLoadCanceled reports whether err came from the caller context used for a

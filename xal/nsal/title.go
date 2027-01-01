@@ -28,14 +28,48 @@ import (
 // Default caches the result in memory. Subsequence calls return the
 // cached value without revalidation.
 func Default(ctx context.Context) (*TitleData, error) {
-	defaultTitleMu.Lock()
-	defer defaultTitleMu.Unlock()
-	if defaultTitle != nil {
-		// When the default title has already been cached, we reuse it.
-		// Currently, there is no revalidation and it just reuses the data forever.
-		return defaultTitle, nil
-	}
+	for {
+		defaultTitleMu.Lock()
+		if defaultTitle != nil {
+			t := defaultTitle
+			defaultTitleMu.Unlock()
+			return t, nil
+		}
+		if req := defaultTitleLoading; req != nil {
+			defaultTitleMu.Unlock()
+			select {
+			case <-req.done:
+				if req.err == nil {
+					return req.title, nil
+				}
+				// The failure may be specific to the loader's context or HTTP client, so retry with ours.
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		req := &titleRequest{done: make(chan struct{})}
+		defaultTitleLoading = req
+		defaultTitleMu.Unlock()
 
+		t, err := fetchDefaultTitle(ctx)
+
+		defaultTitleMu.Lock()
+		if err == nil {
+			defaultTitle = t
+		}
+		req.title, req.err = t, err
+		defaultTitleLoading = nil
+		close(req.done)
+		defaultTitleMu.Unlock()
+		return t, err
+	}
+}
+
+func fetchDefaultTitle(ctx context.Context) (*TitleData, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://title.mgt.xboxlive.com/titles/default/endpoints?type=1", nil)
 	if err != nil {
 		return nil, fmt.Errorf("make request: %w", err)
@@ -50,6 +84,9 @@ func Default(ctx context.Context) (*TitleData, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.Header.Get("Age") == "" {
+		timestamp.Update(resp.Header)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, xal.UnexpectedStatus(resp)
 	}
@@ -60,7 +97,6 @@ func Default(ctx context.Context) (*TitleData, error) {
 	if t == nil {
 		return nil, errors.New("xal/nsal: invalid title data")
 	}
-	defaultTitle = t
 	return t, nil
 }
 
@@ -69,7 +105,9 @@ var (
 	// Note that authentication requests should still use AuthPolicy to sign the request using
 	// their proof key.
 	defaultTitle *TitleData
-	// defaultTitleMu guards defaultTitle from concurrent read/write access.
+	// defaultTitleLoading deduplicates concurrent cold loads without holding defaultTitleMu across network I/O.
+	defaultTitleLoading *titleRequest
+	// defaultTitleMu guards defaultTitle and defaultTitleLoading.
 	defaultTitleMu sync.Mutex
 )
 
@@ -103,10 +141,16 @@ func Title(ctx context.Context, token interface{ SetAuthHeader(req *http.Request
 		return nil, err
 	}
 	defer resp.Body.Close()
-	timestamp.Update(resp.Header)
+	if resp.Header.Get("Age") == "" {
+		timestamp.Update(resp.Header)
+	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, xal.UnexpectedStatus(resp)
+		statusErr := xal.UnexpectedStatus(resp)
+		if tokenExpired(resp) {
+			return nil, errors.Join(statusErr, errTokenExpired)
+		}
+		return nil, statusErr
 	}
 	var t *TitleData
 	if err := json.NewDecoder(resp.Body).Decode(&t); err != nil {

@@ -2,6 +2,7 @@ package mpsd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -89,16 +90,36 @@ func (c *Client) Close() error {
 	return c.CloseContext(ctx)
 }
 
+// sessionSnapshot returns the currently tracked sessions without keeping
+// sessionsMu held while callers perform network or close operations.
+func (c *Client) sessionSnapshot() []*Session {
+	c.sessionsMu.RLock()
+	defer c.sessionsMu.RUnlock()
+
+	sessions := make([]*Session, 0, len(c.sessions))
+	for _, session := range c.sessions {
+		sessions = append(sessions, session)
+	}
+	return sessions
+}
+
 // CloseContext closes the Client with the [context.Context].
 // It unsubscribes from the RTA service if any subscription is present on the Client.
 // It is recommended to use the client-set's [github.com/df-mc/go-xsapi.Client.CloseContext] method.
 func (c *Client) CloseContext(ctx context.Context) error {
-	if c.subscription.Active() {
-		if err := c.rta.Unsubscribe(ctx, c.subscription); err != nil {
-			return fmt.Errorf("mpsd: unsubscribe: %w", err)
+	var errs []error
+	for _, session := range c.sessionSnapshot() {
+		if err := session.CloseContext(ctx); err != nil {
+			session.CloseLocal()
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	if c.subscription.Active() {
+		if err := c.rta.Unsubscribe(ctx, c.subscription); err != nil {
+			errs = append(errs, fmt.Errorf("mpsd: unsubscribe: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // contractVersion is the value for the 'x-xbl-contract-version' request header.

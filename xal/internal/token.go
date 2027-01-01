@@ -2,6 +2,8 @@ package internal
 
 import (
 	"time"
+
+	"github.com/df-mc/go-xsapi/v2/xal/internal/timestamp"
 )
 
 // expirationDelta is the safety margin before expiration when tokens stop being reusable.
@@ -29,7 +31,7 @@ func (t *Token[C]) Valid() bool {
 }
 
 // ValidToken reports whether token is non-empty and expires after the refresh
-// margin used for Xbox authentication tokens.
+// margin used for Xbox authentication tokens, using the server-synced Xbox clock.
 func ValidToken(token string, notAfter time.Time) bool {
-	return token != "" && time.Now().Before(notAfter.Add(-expirationDelta))
+	return token != "" && timestamp.Now().Before(notAfter.Add(-expirationDelta))
 }
